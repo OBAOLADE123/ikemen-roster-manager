@@ -1,0 +1,4641 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Ikemen GO / MUGEN Character & Stage Manager
+==========================================
+
+A graphical installer and manager for Ikemen GO and MUGEN characters and stages.
+
+* Installs characters/stages from .zip (built in), .7z / .rar (via 7-Zip, WinRAR
+  or Windows' built-in tar) or from an already extracted folder.
+* Creates the character/stage folder (named after the archive) when the archive
+  has no folder of its own.
+* Detects automatically whether an archive holds characters or stages, or lets
+  you force "everything is a character" / "everything is a stage".
+* Edits select.def: add / remove / reorder / empty slots / random slots, put
+  several characters into one slot (Ikemen GO "slot" feature), undo / redo.
+* Edits the select grid in system.def ([Select Info]: rows, columns, cell size,
+  spacing, position...) with a live preview of the select screen, including the
+  characters' small portraits, so new slots never become a jumbled mess.
+* Deletes characters and stages safely (Recycle Bin by default) and removes them
+  from select.def in the same step.
+* Every save of select.def / system.def is backed up first in
+  <game>/_manager_backups/.
+
+Needs only Python 3.8+ with Tkinter (included in the python.org Windows installer).
+Run:  python ikemen_manager.py            (or double-click "Run Manager.bat")
+You can also drag archives onto the script / exe to install them.
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import datetime
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import zipfile
+import zlib
+from pathlib import Path
+
+APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
+APP_VERSION = "1.0.0"
+IS_WIN = os.name == "nt"
+SETTINGS_FILE = Path.home() / ".ikemen_char_stage_manager.json"
+JUNK_NAMES = {"__macosx", ".ds_store", "thumbs.db", "desktop.ini"}
+ARCHIVE_EXTS = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".tbz2", ".txz")
+STAGE_FILE_EXTS = {".sff", ".mp3", ".ogg", ".wav", ".mid", ".midi", ".flac", ".mod", ".xm",
+                   ".s3m", ".it", ".glb", ".gltf", ".snd", ".opus", ".m4a", ".zss", ".lua"}
+BLANK_WORDS = {"blank", "empty", "emptyslot", "blankslot", "nochar", "x"}
+
+DEFAULT_SETTINGS = {
+    "last_game": "",
+    "games": {},                 # per game folder overrides: engine/select/system
+    "blank_keyword": "blank",    # word written for an empty select slot
+    "slot_syntax": "auto",       # auto | classic | new
+    "classic_prev": "d",         # previous= key added in classic slot groups
+    "classic_next": "w",         # next= key added in classic slot groups
+    "delete_mode": "trash",      # trash | permanent
+    "add_position": "end",       # end | first_blank
+    "keep_blank_on_remove": False,
+    "show_portraits": True,
+    "fit_portraits": True,
+    "show_names": True,
+    "show_guides": True,
+    "max_backups": 30,
+}
+
+
+class Settings(dict):
+    @classmethod
+    def load(cls):
+        s = cls(copy.deepcopy(DEFAULT_SETTINGS))
+        try:
+            data = json.loads(SETTINGS_FILE.read_text("utf-8"))
+            if isinstance(data, dict):
+                s.update(data)
+        except (OSError, ValueError):
+            pass
+        return s
+
+    def save(self):
+        try:
+            SETTINGS_FILE.write_text(json.dumps(self, indent=2), "utf-8")
+        except OSError:
+            pass
+
+    def game_overrides(self, root) -> dict:
+        return self.setdefault("games", {}).setdefault(str(root), {})
+
+
+# ============================================================================
+# Text helpers
+# ============================================================================
+SECTION_RE = re.compile(r"^\s*\[\s*([^\]]*?)\s*\]")
+
+
+def decode_best(data: bytes) -> str:
+    """Decode text for *display / reading only*."""
+    if data[:3] == b"\xef\xbb\xbf":
+        data = data[3:]
+    for enc in ("utf-8", "cp932", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
+
+def read_text_best(path) -> str:
+    try:
+        return decode_best(Path(path).read_bytes())
+    except OSError:
+        return ""
+
+
+def split_comment(line: str):
+    """Split 'key = value ; comment' -> ('key = value ', '; comment')."""
+    inq = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            inq = not inq
+        elif ch == ";" and not inq:
+            return line[:i], line[i:]
+    return line, ""
+
+
+def unquote(v) -> str:
+    if v is None:
+        return ""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        v = v[1:-1]
+    return v.strip()
+
+
+def sanitize_folder(name: str) -> str:
+    name = re.sub(r'[,;<>:"/\\|?*\x00-\x1f]', "_", name or "").strip(" .")
+    return name or "unnamed"
+
+
+def is_within(path, parent) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(parent).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+class TextFile:
+    """A text file that round-trips byte-exactly (UTF-8 or Latin-1), keeping BOM
+    and newline style, so untouched lines are never altered."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        data = self.path.read_bytes() if self.path.is_file() else b""
+        self.bom = data.startswith(b"\xef\xbb\xbf")
+        if self.bom:
+            data = data[3:]
+        try:
+            text = data.decode("utf-8")
+            self.encoding = "utf-8"
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+            self.encoding = "latin-1"
+        self.newline = "\r\n" if "\r\n" in text else "\n"
+        self.lines = text.replace("\r\n", "\n").split("\n")
+
+    def text(self) -> str:
+        return self.newline.join(self.lines)
+
+    def save(self):
+        data = self.text().encode(self.encoding, errors="replace")
+        if self.bom:
+            data = b"\xef\xbb\xbf" + data
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, self.path)
+
+
+class IniDoc:
+    """Minimal MUGEN-style ini reader (first value wins, keys lower-cased)."""
+
+    def __init__(self, text: str):
+        self.entries = []
+        self.sections = []
+        sec = ""
+        for n, line in enumerate(text.splitlines()):
+            body, _ = split_comment(line)
+            m = SECTION_RE.match(body)
+            if m:
+                sec = m.group(1).strip().lower()
+                self.sections.append(sec)
+                continue
+            if "=" in body:
+                k, v = body.split("=", 1)
+                self.entries.append((sec, k.strip().lower(), v.strip(), n))
+
+    def get(self, section, key, default=None):
+        for s, k, v, _ in self.entries:
+            if s == section and k == key:
+                return v
+        return default
+
+    def keys(self, section) -> set:
+        return {k for s, k, _, _ in self.entries if s == section}
+
+
+def classify_def(text: str):
+    """Return (kind, IniDoc). kind: char | stage | storyboard | screenpack | select | other"""
+    ini = IniDoc(text)
+    secs = set(ini.sections)
+    if "scenedef" in secs:
+        return "storyboard", ini
+    if secs & {"stageinfo", "bgdef", "camera", "playerinfo"}:
+        return "stage", ini
+    fk = ini.keys("files")
+    if fk & {"cmd", "cns", "anim", "sprite", "st", "stcommon"} and fk & {"sprite", "anim", "cmd", "cns"}:
+        return "char", ini
+    if secs & {"characters", "extrastages"}:
+        return "select", ini
+    if secs & {"select info", "title info", "vs screen"} or fk & {"select", "fight"}:
+        return "screenpack", ini
+    return "other", ini
+
+
+def char_info_from_ini(ini: IniDoc) -> dict:
+    def g(k):
+        return unquote(ini.get("info", k, ""))
+    return {
+        "name": g("name"), "displayname": g("displayname"), "author": g("author"),
+        "versiondate": g("versiondate"), "mugenversion": g("mugenversion"),
+        "localcoord": g("localcoord"), "portraitscale": g("portraitscale"),
+        "sprite": unquote(ini.get("files", "sprite", "")),
+        "pal1": unquote(ini.get("files", "pal1", "")),
+    }
+
+
+def find_file_ci(folder: Path, rel: str):
+    """Find folder/rel, case-insensitively if needed."""
+    if not rel:
+        return None
+    rel = rel.replace("\\", "/").strip()
+    p = folder / rel
+    if p.is_file():
+        return p
+    cur = folder
+    for part in [x for x in rel.split("/") if x]:
+        try:
+            match = next((c for c in cur.iterdir() if c.name.lower() == part.lower()), None)
+        except OSError:
+            return None
+        if match is None:
+            return None
+        cur = match
+    return cur if cur.is_file() else None
+
+
+# ============================================================================
+# SFF (sprite file) reading -> small RGBA portraits, PNG encode for Tk
+# ============================================================================
+def _pal_from_rgb(data, step=3):
+    pal = []
+    for i in range(256):
+        o = i * step
+        if o + 3 <= len(data):
+            pal.append((data[o], data[o + 1], data[o + 2]))
+        else:
+            pal.append((i, i, i))
+    return pal
+
+
+def _pal_from_act(data):
+    pal = []
+    for i in range(256):
+        o = (255 - i) * 3
+        pal.append(tuple(data[o:o + 3]) if o + 3 <= len(data) else (i, i, i))
+    return pal
+
+
+def indexed_to_rgba(px, w, h, pal) -> bytes:
+    table = [bytes((r, g, b, 255)) for (r, g, b) in pal]
+    table[0] = b"\x00\x00\x00\x00"
+    n = w * h
+    px = bytes(px[:n]) if len(px) >= n else bytes(px) + bytes(n - len(px))
+    return b"".join(map(table.__getitem__, px))
+
+
+def decode_pcx(data):
+    if len(data) < 128:
+        return None
+    bpp = data[3]
+    xmin, ymin, xmax, ymax = struct.unpack_from("<HHHH", data, 4)
+    nplanes = data[65]
+    bpl = struct.unpack_from("<H", data, 66)[0]
+    w, h = xmax - xmin + 1, ymax - ymin + 1
+    if bpp != 8 or nplanes != 1 or w <= 0 or h <= 0 or w > 8192 or h > 8192:
+        return None
+    total = bpl * h
+    buf = bytearray(total)
+    i, j, n = 128, 0, len(data)
+    while j < total and i < n:
+        b = data[i]
+        i += 1
+        if b & 0xC0 == 0xC0:
+            cnt = b & 0x3F
+            if i >= n:
+                break
+            v = data[i]
+            i += 1
+            k = min(cnt, total - j)
+            buf[j:j + k] = bytes((v,)) * k
+            j += cnt
+        else:
+            buf[j] = b
+            j += 1
+    out = bytearray(w * h)
+    for row in range(h):
+        out[row * w:(row + 1) * w] = buf[row * bpl:row * bpl + w]
+    return w, h, bytes(out)
+
+
+def rle8_decode(src, n):
+    out = bytearray(n)
+    i = j = 0
+    L = len(src)
+    while j < n and i < L:
+        d = src[i]
+        i += 1
+        if d & 0xC0 == 0x40:
+            cnt = d & 0x3F
+            if i >= L:
+                break
+            d = src[i]
+            i += 1
+        else:
+            cnt = 1
+        k = min(cnt, n - j)
+        out[j:j + k] = bytes((d,)) * k
+        j += cnt
+    return bytes(out)
+
+
+def rle5_decode(src, n):
+    out = bytearray(n)
+    i = j = 0
+    try:
+        while j < n and i < len(src):
+            rl = src[i]
+            i += 1
+            dl = src[i] & 0x7F
+            c = 0
+            if src[i] >> 7:
+                i += 1
+                c = src[i]
+            i += 1
+            while True:
+                if j < n:
+                    out[j] = c
+                    j += 1
+                rl -= 1
+                if rl < 0:
+                    dl -= 1
+                    if dl < 0:
+                        break
+                    c = src[i] & 0x1F
+                    rl = src[i] >> 5
+                    i += 1
+    except IndexError:
+        pass
+    return bytes(out)
+
+
+def lz5_decode(src, n):
+    out = bytearray(n)
+    L = len(src)
+    if L == 0:
+        return bytes(out)
+    i = 0
+    ct = src[0]
+    cts = 0
+    rb = 0
+    rbc = 0
+    if i < L - 1:
+        i += 1
+    j = 0
+    while j < n:
+        d = src[i]
+        if i < L - 1:
+            i += 1
+        if ct & (1 << cts):
+            if d & 0x3F == 0:
+                d = ((d << 2) | src[i]) + 1
+                if i < L - 1:
+                    i += 1
+                cnt = src[i] + 2
+                if i < L - 1:
+                    i += 1
+            else:
+                rb |= (d & 0xC0) >> rbc
+                rbc += 2
+                cnt = d & 0x3F
+                if rbc < 8:
+                    d = src[i] + 1
+                    if i < L - 1:
+                        i += 1
+                else:
+                    d = rb + 1
+                    rb = rbc = 0
+            while True:
+                if j < n:
+                    out[j] = out[j - d] if j - d >= 0 else 0
+                    j += 1
+                cnt -= 1
+                if cnt < 0:
+                    break
+        else:
+            if d & 0xE0 == 0:
+                cnt = src[i] + 8
+                if i < L - 1:
+                    i += 1
+            else:
+                cnt = d >> 5
+                d &= 0x1F
+            while cnt > 0:
+                if j < n:
+                    out[j] = d
+                    j += 1
+                cnt -= 1
+        cts += 1
+        if cts >= 8:
+            ct = src[i]
+            cts = 0
+            if i < L - 1:
+                i += 1
+    return bytes(out)
+
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def png_decode(data):
+    if data[:8] != PNG_SIG:
+        return None
+    pos, idat, plte, trns, hdr = 8, [], None, None, None
+    while pos + 8 <= len(data):
+        ln, typ = struct.unpack_from(">I4s", data, pos)
+        body = data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if typ == b"IHDR":
+            hdr = struct.unpack(">IIBBBBB", body[:13])
+        elif typ == b"PLTE":
+            plte = body
+        elif typ == b"tRNS":
+            trns = body
+        elif typ == b"IDAT":
+            idat.append(body)
+        elif typ == b"IEND":
+            break
+    if not hdr:
+        return None
+    w, h, bd, ct, _, _, il = hdr
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ct)
+    if il or ch is None or bd not in (1, 2, 4, 8) or (bd < 8 and ct not in (0, 3)):
+        return None
+    raw = zlib.decompress(b"".join(idat))
+    bpp = max(1, (ch * bd) // 8)
+    stride = (w * ch * bd + 7) // 8
+    rows, prev, p = [], bytearray(stride), 0
+    for _ in range(h):
+        f = raw[p]
+        line = bytearray(raw[p + 1:p + 1 + stride])
+        p += 1 + stride
+        if f == 1:
+            for x in range(bpp, stride):
+                line[x] = (line[x] + line[x - bpp]) & 255
+        elif f == 2:
+            for x in range(stride):
+                line[x] = (line[x] + prev[x]) & 255
+        elif f == 3:
+            for x in range(stride):
+                a = line[x - bpp] if x >= bpp else 0
+                line[x] = (line[x] + ((a + prev[x]) >> 1)) & 255
+        elif f == 4:
+            for x in range(stride):
+                a = line[x - bpp] if x >= bpp else 0
+                b = prev[x]
+                c = prev[x - bpp] if x >= bpp else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[x] = (line[x] + pr) & 255
+        rows.append(line)
+        prev = line
+    return w, h, ct, bd, rows, plte, trns
+
+
+def png_pixels(dec):
+    """-> ('idx', bytes) for palette images, ('rgba', bytes) otherwise."""
+    w, h, ct, bd, rows, plte, trns = dec
+    if ct == 3:
+        out = bytearray(w * h)
+        mask = (1 << bd) - 1
+        for y, row in enumerate(rows):
+            if bd == 8:
+                out[y * w:(y + 1) * w] = row[:w]
+            else:
+                for x in range(w):
+                    bit = x * bd
+                    out[y * w + x] = (row[bit // 8] >> (8 - bd - bit % 8)) & mask
+        return "idx", bytes(out)
+    out = bytearray()
+    for row in rows:
+        if ct == 6:
+            out += row[:w * 4]
+        elif ct == 2:
+            for x in range(w):
+                out += row[x * 3:x * 3 + 3] + b"\xff"
+        elif ct == 0:
+            for x in range(w):
+                v = row[x]
+                out += bytes((v, v, v, 255))
+        elif ct == 4:
+            for x in range(w):
+                v, a = row[x * 2], row[x * 2 + 1]
+                out += bytes((v, v, v, a))
+    return "rgba", bytes(out)
+
+
+def png_encode_rgba(w, h, rgba) -> bytes:
+    stride = w * 4
+    raw = b"".join(b"\x00" + rgba[y * stride:(y + 1) * stride] for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (PNG_SIG + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def scale_rgba(w, h, rgba, nw, nh) -> bytes:
+    if nw == w and nh == h:
+        return rgba
+    xs = [((x * w) // nw) * 4 for x in range(nw)]
+    out = []
+    for y in range(nh):
+        base = ((y * h) // nh) * w * 4
+        out.append(b"".join(rgba[base + xx:base + xx + 4] for xx in xs))
+    return b"".join(out)
+
+
+def _sff1_sprite(f, hdr, group, number, act_path):
+    nimg, first = struct.unpack_from("<II", hdr, 20)
+    entries, target, off = [], None, first
+    for i in range(min(nimg, 300000)):
+        f.seek(off)
+        sh = f.read(32)
+        if len(sh) < 19:
+            break
+        nxt, ln, x, y, g, n, link, same = struct.unpack_from("<IIhhHHHB", sh)
+        entries.append((off, ln, x, y, link, same))
+        if g == group and n == number:
+            target = i
+            break
+        if nxt <= off:
+            break
+        off = nxt
+    if target is None:
+        return None
+    idx, hops = target, 0
+    while entries[idx][1] == 0 and hops < 16:
+        link = entries[idx][4]
+        if link >= len(entries) or link == idx:
+            return None
+        idx, hops = link, hops + 1
+    off, ln, _, _, _, same = entries[idx]
+    ax, ay = entries[target][2], entries[target][3]
+    f.seek(off + 32)
+    data = f.read(ln)
+    dec = decode_pcx(data)
+    if not dec:
+        return None
+    w, h, px = dec
+    pal = None
+    if not same and len(data) >= 128 + 769 and data[-769] == 0x0C:
+        pal = _pal_from_rgb(data[-768:])
+    if pal is None and act_path and Path(act_path).is_file():
+        try:
+            pal = _pal_from_act(Path(act_path).read_bytes())
+        except OSError:
+            pal = None
+    if pal is None:
+        for k in range(idx - 1, -1, -1):
+            o2, l2, _, _, _, s2 = entries[k]
+            if l2 > 769 and not s2:
+                f.seek(o2 + 32 + l2 - 769)
+                tail = f.read(769)
+                if tail[:1] == b"\x0c":
+                    pal = _pal_from_rgb(tail[1:])
+                break
+    if pal is None:
+        pal = [(i, i, i) for i in range(256)]
+    return w, h, indexed_to_rgba(px, w, h, pal), ax, ay
+
+
+def _sff2_palette(f, pal_off, npal, lofs, idx):
+    hops = 0
+    while 0 <= idx < npal and hops < 16:
+        f.seek(pal_off + idx * 16)
+        b = f.read(16)
+        if len(b) < 16:
+            break
+        _, _, _, link, pofs, plen = struct.unpack("<HHHHII", b)
+        if plen == 0 and link != idx:
+            idx, hops = link, hops + 1
+            continue
+        f.seek(lofs + pofs)
+        return _pal_from_rgb(f.read(plen), 4)
+    return [(i, i, i) for i in range(256)]
+
+
+def _sff2_sprite(f, hdr, group, number):
+    if len(hdr) < 64:
+        return None
+    spr_off, nspr, pal_off, npal, lofs, _llen, tofs = struct.unpack_from("<IIIIIII", hdr, 36)
+    if nspr > 500000:
+        return None
+    f.seek(spr_off)
+    raw = f.read(28 * nspr)
+    count = len(raw) // 28
+    target = None
+    for i in range(count):
+        g, n = struct.unpack_from("<HH", raw, i * 28)
+        if g == group and n == number:
+            target = i
+            break
+    if target is None:
+        return None
+    _, _, w, h, ax, ay, link, fmt, _d, ofs, size, palidx, flags = struct.unpack_from(
+        "<HHHHhhHBBIIHH", raw, target * 28)
+    idx, hops = target, 0
+    while size == 0 and hops < 16 and link < count and link != idx:
+        idx = link
+        _, _, w, h, _, _, link, fmt, _d, ofs, size, palidx, flags = struct.unpack_from(
+            "<HHHHhhHBBIIHH", raw, idx * 28)
+        hops += 1
+    if size == 0 or w == 0 or h == 0:
+        return None
+    f.seek((tofs if flags & 1 else lofs) + ofs)
+    blob = f.read(size)
+    npx = w * h
+    if fmt == 0:
+        px = blob[4:4 + npx] if len(blob) >= npx + 4 else blob[:npx]
+    elif fmt == 2:
+        px = rle8_decode(blob[4:], npx)
+    elif fmt == 3:
+        px = rle5_decode(blob[4:], npx)
+    elif fmt == 4:
+        px = lz5_decode(blob[4:], npx)
+    elif fmt in (10, 11, 12):
+        dec = png_decode(blob[4:])
+        if not dec:
+            return None
+        kind, pix = png_pixels(dec)
+        w, h = dec[0], dec[1]
+        if kind == "rgba":
+            return w, h, pix, ax, ay
+        px = pix
+    else:
+        return None
+    pal = _sff2_palette(f, pal_off, npal, lofs, palidx)
+    return w, h, indexed_to_rgba(px, w, h, pal), ax, ay
+
+
+def load_sff_sprite(path, group, number, act_path=None):
+    """Return (w, h, rgba_bytes, axis_x, axis_y) or None."""
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 36 or hdr[:12] != b"ElecbyteSpr\x00":
+                return None
+            if hdr[15] == 1:
+                return _sff1_sprite(f, hdr, group, number, act_path)
+            if hdr[15] == 2:
+                return _sff2_sprite(f, hdr, group, number)
+    except (OSError, struct.error, zlib.error, IndexError, ValueError):
+        return None
+    return None
+
+
+# ============================================================================
+# Game folder
+# ============================================================================
+def detect_engine(root) -> str:
+    root = Path(root)
+    try:
+        names = [n.lower() for n in os.listdir(root)]
+    except OSError:
+        return "ikemen"
+    if (any(n.startswith("ikemen") for n in names) or (root / "external").is_dir()
+            or (root / "save" / "config.json").exists() or (root / "save" / "config.ini").exists()):
+        return "ikemen"
+    if "mugen.exe" in names or (root / "data" / "mugen.cfg").exists():
+        return "mugen"
+    return "ikemen"
+
+
+class Game:
+    def __init__(self, root, settings: Settings):
+        self.root = Path(root).resolve()
+        ov = settings.game_overrides(self.root)
+        self.engine = ov.get("engine") or detect_engine(self.root)
+        self.chars_dir = self.root / "chars"
+        self.stages_dir = self.root / "stages"
+        self.system_def = Path(ov["system"]) if ov.get("system") else self.find_motif()
+        self.select_def = Path(ov["select"]) if ov.get("select") else self.find_select()
+
+    @property
+    def is_ikemen(self):
+        return self.engine == "ikemen"
+
+    @property
+    def engine_label(self):
+        return "Ikemen GO" if self.is_ikemen else "MUGEN"
+
+    def find_motif(self) -> Path:
+        cands = []
+        ini = self.root / "save" / "config.ini"
+        if ini.is_file():
+            m = re.search(r"(?im)^\s*motif\s*=\s*(.+?)\s*$", read_text_best(ini))
+            if m:
+                cands.append(m.group(1))
+        js = self.root / "save" / "config.json"
+        if js.is_file():
+            try:
+                data = json.loads(read_text_best(js))
+                if isinstance(data, dict) and data.get("Motif"):
+                    cands.append(str(data["Motif"]))
+            except ValueError:
+                pass
+        cfg = self.root / "data" / "mugen.cfg"
+        if cfg.is_file():
+            v = IniDoc(read_text_best(cfg)).get("options", "motif")
+            if v:
+                cands.append(v)
+        cands.append("data/system.def")
+        for c in cands:
+            p = self.root / unquote(c).replace("\\", "/")
+            if p.is_file():
+                return p
+        return self.root / "data" / "system.def"
+
+    def motif_file(self, name, motif=None) -> Path:
+        name = unquote(name).replace("\\", "/")
+        base = Path(motif or self.system_def).parent
+        for d in (base, self.root / "data", self.root):
+            p = d / name
+            if p.is_file():
+                return p
+        return base / name
+
+    def find_select(self) -> Path:
+        name = "select.def"
+        if self.system_def.is_file():
+            ini = IniDoc(read_text_best(self.system_def))
+            name = unquote(ini.get("files", "select", "select.def")) or "select.def"
+        return self.motif_file(name)
+
+    def rel(self, p) -> str:
+        try:
+            return Path(p).resolve().relative_to(self.root).as_posix()
+        except ValueError:
+            return str(p)
+
+    @property
+    def backups_dir(self):
+        return self.root / "_manager_backups"
+
+
+def make_backup(path, game_root, keep=30):
+    path = Path(path)
+    if not path.is_file():
+        return None
+    bdir = Path(game_root) / "_manager_backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = bdir / f"{path.stem}_{stamp}{path.suffix}"
+    k = 2
+    while dst.exists():
+        dst = bdir / f"{path.stem}_{stamp}-{k}{path.suffix}"
+        k += 1
+    shutil.copy2(path, dst)
+    olds = sorted(bdir.glob(f"{path.stem}_*{path.suffix}"))
+    for o in olds[:-max(1, int(keep))]:
+        try:
+            o.unlink()
+        except OSError:
+            pass
+    return dst
+
+
+# ============================================================================
+# Installed characters / stages
+# ============================================================================
+class CharInfo:
+    def __init__(self, folder, path, defs, main_def, info):
+        self.folder = folder          # relative to chars/, e.g. "Ryu" or "DC/Batman"
+        self.path = Path(path)
+        self.defs = defs              # def file names inside the folder
+        self.main_def = main_def
+        self.info = info
+
+    @property
+    def name(self):
+        return self.info.get("displayname") or self.info.get("name") or self.folder
+
+    @property
+    def token(self):
+        if "/" not in self.folder and Path(self.main_def).stem.lower() == self.folder.lower():
+            return self.folder
+        return f"{self.folder}/{self.main_def}"
+
+    def token_for(self, d):
+        if "/" not in self.folder and Path(d).stem.lower() == self.folder.lower():
+            return self.folder
+        return f"{self.folder}/{d}"
+
+    def def_key(self, d=None):
+        return f"{self.folder}/{d or self.main_def}".lower()
+
+    @property
+    def def_path(self):
+        return self.path / self.main_def
+
+    def sprite_path(self):
+        return find_file_ci(self.path, self.info.get("sprite", ""))
+
+    def act_path(self):
+        return find_file_ci(self.path, self.info.get("pal1", ""))
+
+    def localcoord_w(self):
+        try:
+            return float(re.split(r"[,\s]+", self.info.get("localcoord", "").strip())[0])
+        except (ValueError, IndexError):
+            return 0.0
+
+
+class StageInfo:
+    def __init__(self, relpath, path, ini):
+        self.relpath = relpath        # root-relative, e.g. "stages/kfm.def"
+        self.path = Path(path)
+        self.name = unquote(ini.get("info", "name", "")) or self.path.stem
+        self.author = unquote(ini.get("info", "author", ""))
+        self.spr = unquote(ini.get("bgdef", "spr", ""))
+        self.bgmusic = unquote(ini.get("music", "bgmusic", ""))
+
+    @property
+    def key(self):
+        return self.relpath.lower()
+
+
+def _scan_char_dir(d: Path, folder: str):
+    defs = []
+    try:
+        files = sorted([f for f in d.iterdir() if f.is_file() and f.suffix.lower() == ".def"],
+                       key=lambda p: p.name.lower())
+    except OSError:
+        return None
+    for f in files:
+        kind, ini = classify_def(read_text_best(f))
+        if kind == "char":
+            defs.append((f.name, ini))
+    if not defs:
+        return None
+    main = next((n for n, _ in defs if Path(n).stem.lower() == d.name.lower()), None)
+    if main is None:
+        main = sorted((n for n, _ in defs), key=lambda n: (len(n), n.lower()))[0]
+    ini = dict(defs)[main]
+    return CharInfo(folder, d, [n for n, _ in defs], main, char_info_from_ini(ini))
+
+
+def scan_chars(game: Game):
+    out = []
+    if not game.chars_dir.is_dir():
+        return out
+    for top in sorted(game.chars_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not top.is_dir() or top.name.lower() in JUNK_NAMES or top.name.startswith("_"):
+            continue
+        ci = _scan_char_dir(top, top.name)
+        if ci:
+            out.append(ci)
+            continue
+        try:
+            subs = sorted([s for s in top.iterdir() if s.is_dir()], key=lambda p: p.name.lower())
+        except OSError:
+            subs = []
+        for sub in subs:
+            ci = _scan_char_dir(sub, f"{top.name}/{sub.name}")
+            if ci:
+                out.append(ci)
+    return out
+
+
+def scan_stages(game: Game):
+    out = []
+    if not game.stages_dir.is_dir():
+        return out
+    base_depth = len(game.stages_dir.parts)
+    for dp, dns, fns in os.walk(game.stages_dir):
+        dns[:] = sorted(d for d in dns if d.lower() not in JUNK_NAMES)
+        if len(Path(dp).parts) - base_depth >= 4:
+            dns[:] = []
+        for fn in sorted(fns, key=str.lower):
+            if not fn.lower().endswith(".def"):
+                continue
+            p = Path(dp) / fn
+            kind, ini = classify_def(read_text_best(p))
+            if kind == "stage":
+                out.append(StageInfo(game.rel(p), p, ini))
+    return out
+
+
+def char_token_key(token: str) -> str:
+    """Normalise a select.def character token to 'folder/file.def' (lower case)."""
+    t = unquote(token).replace("\\", "/").strip().strip("/")
+    if t.lower().startswith("chars/"):
+        t = t[6:]
+    if t.lower().endswith((".def", ".zip")):
+        return t.lower()
+    base = t.rsplit("/", 1)[-1]
+    return f"{t}/{base}.def".lower()
+
+
+def stage_token_key(token: str) -> str:
+    t = unquote(token).replace("\\", "/").strip()
+    while t.startswith("./"):
+        t = t[2:]
+    return t.lower()
+
+
+# ============================================================================
+# select.def model
+# ============================================================================
+PARAM_RE = re.compile(r"^\s*([A-Za-z_][\w.]*)\s*=(.*)$", re.S)
+GROUP_OPEN_RE = re.compile(r"^\s*slot\s*(=)?\s*\{\s*$", re.I)
+GROUP_CLOSE_RE = re.compile(r"^\s*\}\s*,?\s*$")
+
+
+class Raw:
+    def __init__(self, text):
+        self.text = text
+
+
+class Entry:
+    def __init__(self, token="", stage="", params=None, comment="", indent="", stage_section=False):
+        self.raw = None
+        self.token = token
+        self.stage = stage
+        self.params = params or []
+        self.comment = comment
+        self.indent = indent
+        self.stage_section = stage_section
+
+    @classmethod
+    def parse(cls, line, stage_section=False, blank_words=BLANK_WORDS):
+        body, comment = split_comment(line)
+        indent = line[:len(line) - len(line.lstrip())]
+        toks = [t.strip() for t in body.strip().split(",")]
+        e = cls(token=toks[0], comment=comment.strip(), indent=indent, stage_section=stage_section)
+        e.raw = line
+        stage_set = stage_section
+        in_unlock = False
+        for t in toks[1:]:
+            m = PARAM_RE.match(t)
+            if in_unlock:
+                e.params[-1][1] += ", " + t
+            elif m:
+                e.params.append([m.group(1), m.group(2).strip()])
+                in_unlock = m.group(1).lower() == "unlock"
+            elif not stage_set and not e.params:
+                e.stage = t
+                stage_set = True
+            elif e.params and t:
+                e.params[-1][1] += ", " + t
+        return e
+
+    @property
+    def dirty(self):
+        return self.raw is None
+
+    def touch(self):
+        self.raw = None
+
+    def kind(self, blank_words=BLANK_WORDS):
+        if self.stage_section:
+            return "stage"
+        t = self.token.strip().lower()
+        if t == "randomselect":
+            return "random"
+        if t in blank_words or not t:
+            return "blank"
+        return "char"
+
+    def text(self):
+        if self.raw is not None:
+            return self.raw
+        parts = [self.token]
+        if self.stage and not self.stage_section:
+            parts.append(self.stage)
+        parts += [f"{k}={v}" for k, v in self.params]
+        s = self.indent + ", ".join(parts)
+        if self.comment:
+            s += "   " + self.comment
+        return s
+
+    def get_param(self, key):
+        for k, v in self.params:
+            if k.lower() == key.lower():
+                return v
+        return None
+
+    def set_param(self, key, value):
+        for p in self.params:
+            if p[0].lower() == key.lower():
+                p[1] = value
+                self.touch()
+                return
+        self.params.append([key, value])
+        self.touch()
+
+    def del_param(self, key):
+        n = len(self.params)
+        self.params = [p for p in self.params if p[0].lower() != key.lower()]
+        if len(self.params) != n:
+            self.touch()
+
+    def params_text(self):
+        return ", ".join(f"{k}={v}" for k, v in self.params)
+
+    def set_params_text(self, text):
+        e = Entry.parse("x, " + text if text.strip() else "x", stage_section=True)
+        self.params = e.params
+        self.touch()
+
+
+class Group:
+    def __init__(self, members=None, style="classic", header=None, footer="}", indent=""):
+        self.members = members or []
+        self.style = style
+        self.header_raw = header
+        self.footer_raw = footer
+        self.indent = indent
+
+    def entries(self):
+        return [m for m in self.members if isinstance(m, Entry)]
+
+    def set_style(self, style):
+        if style != self.style:
+            self.style = style
+            self.header_raw = None
+
+    def lines(self):
+        hdr = self.header_raw if self.header_raw is not None else (
+            self.indent + ("slot = {" if self.style == "classic" else "slot {"))
+        out = [hdr]
+        for m in self.members:
+            out.append(m.text() if isinstance(m, Entry) else m.text)
+        if self.footer_raw is not None:
+            out.append(self.footer_raw)
+        return out
+
+
+def parse_items(lines, stage_section=False):
+    items, i, n = [], 0, len(lines)
+    while i < n:
+        line = lines[i]
+        body, _ = split_comment(line)
+        m = GROUP_OPEN_RE.match(body)
+        if m:
+            g = Group(style="classic" if m.group(1) else "new", header=line, footer=None,
+                      indent=line[:len(line) - len(line.lstrip())])
+            i += 1
+            while i < n:
+                l2 = lines[i]
+                b2, _ = split_comment(l2)
+                if GROUP_CLOSE_RE.match(b2):
+                    g.footer_raw = l2
+                    i += 1
+                    break
+                if SECTION_RE.match(b2):
+                    break
+                g.members.append(Entry.parse(l2, stage_section) if b2.strip() else Raw(l2))
+                i += 1
+            items.append(g)
+            continue
+        items.append(Entry.parse(line, stage_section) if body.strip() else Raw(line))
+        i += 1
+    return items
+
+
+def serialize_items(items):
+    out = []
+    for it in items:
+        if isinstance(it, Group):
+            out += it.lines()
+        elif isinstance(it, Entry):
+            out.append(it.text())
+        else:
+            out.append(it.text)
+    return out
+
+
+class SelectDef:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.tf = TextFile(self.path)
+        self.blocks = []
+        cur = [None, None, []]
+        for line in self.tf.lines:
+            m = SECTION_RE.match(split_comment(line)[0])
+            if m:
+                self.blocks.append(cur)
+                cur = [m.group(1).strip().lower(), line, []]
+            else:
+                cur[2].append(line)
+        self.blocks.append(cur)
+        b = self._block("characters")
+        self.chars = parse_items(b[2], False) if b else []
+        b = self._block("extrastages")
+        self.stages = parse_items(b[2], True) if b else []
+
+    def _block(self, name):
+        return next((b for b in self.blocks if b[0] == name), None)
+
+    # ---- serialisation
+    def to_lines(self):
+        out, have_c, have_s = [], False, False
+        for name, header, body in self.blocks:
+            if header is not None:
+                out.append(header)
+            if name == "characters" and not have_c:
+                out += serialize_items(self.chars)
+                have_c = True
+            elif name == "extrastages" and not have_s:
+                out += serialize_items(self.stages)
+                have_s = True
+            else:
+                out += body
+        trailing = bool(out) and out[-1] == ""
+        if trailing:
+            out.pop()
+        added = False
+        if not have_c and self.chars:
+            out += ["", "[Characters]"] + serialize_items(self.chars)
+            added = True
+        if not have_s and self.stages:
+            out += ["", "[ExtraStages]"] + serialize_items(self.stages)
+            added = True
+        if trailing or added:
+            out.append("")
+        return out
+
+    def save(self, game_root=None, keep=30):
+        if game_root is not None:
+            make_backup(self.path, game_root, keep)
+        self.tf.lines = self.to_lines()
+        self.tf.save()
+
+    # ---- slot helpers (characters)
+    def slots(self, stages=False):
+        items = self.stages if stages else self.chars
+        return [it for it in items if isinstance(it, (Entry, Group))]
+
+    def items_of(self, stages=False):
+        return self.stages if stages else self.chars
+
+    def append_index(self, stages=False):
+        items = self.items_of(stages)
+        last = -1
+        for i, it in enumerate(items):
+            if isinstance(it, (Entry, Group)):
+                last = i
+        if last >= 0:
+            return last + 1
+        idx = len(items)
+        while idx > 0 and isinstance(items[idx - 1], Raw) and not items[idx - 1].text.strip():
+            idx -= 1
+        return idx
+
+    def append(self, obj, stages=False):
+        self.items_of(stages).insert(self.append_index(stages), obj)
+
+    def insert_after(self, ref, obj, stages=False):
+        items = self.items_of(stages)
+        items.insert(items.index(ref) + 1, obj)
+
+    def insert_before(self, ref, obj, stages=False):
+        items = self.items_of(stages)
+        items.insert(items.index(ref), obj)
+
+    def replace(self, old, new, stages=False):
+        items = self.items_of(stages)
+        items[items.index(old)] = new
+
+    def remove(self, obj, stages=False):
+        self.items_of(stages).remove(obj)
+
+    def swap(self, a, b, stages=False):
+        items = self.items_of(stages)
+        i, j = items.index(a), items.index(b)
+        items[i], items[j] = b, a
+
+    def first_blank(self, blank_words):
+        for it in self.chars:
+            if isinstance(it, Entry) and it.kind(blank_words) == "blank":
+                return it
+        return None
+
+    def all_char_entries(self):
+        """Yield (entry, group_or_None) for every character line."""
+        for it in self.chars:
+            if isinstance(it, Entry):
+                yield it, None
+            elif isinstance(it, Group):
+                for m in it.entries():
+                    yield m, it
+
+    def all_stage_entries(self):
+        for it in self.stages:
+            if isinstance(it, Entry):
+                yield it, None
+            elif isinstance(it, Group):
+                for m in it.entries():
+                    yield m, it
+
+    def remove_member(self, entry, group, stages=False, blank_token=None):
+        """Remove an entry (top-level or inside a slot group)."""
+        if group is None:
+            if blank_token and not stages:
+                self.replace(entry, Entry(token=blank_token, indent=entry.indent), stages)
+            else:
+                self.remove(entry, stages)
+            return
+        group.members.remove(entry)
+        ents = group.entries()
+        if not ents:
+            if blank_token and not stages:
+                self.replace(group, Entry(token=blank_token, indent=group.indent), stages)
+            else:
+                self.remove(group, stages)
+        elif len(ents) == 1:
+            single = ents[0]
+            single.del_param("next")
+            single.del_param("previous")
+            single.indent = group.indent
+            single.touch()
+            self.replace(group, single, stages)
+
+    def detected_style(self):
+        for it in self.chars + self.stages:
+            if isinstance(it, Group):
+                return it.style
+        text = "\n".join(self.tf.lines)
+        if re.search(r"slot\s*=\s*\{", text):
+            return "classic"
+        if re.search(r"(?m)^\s*;?\s*slot\s*\{", text):
+            return "new"
+        return None
+
+
+# ============================================================================
+# system.def [Select Info]
+# ============================================================================
+VAL_RE = re.compile(r"^(\s*[^=;]*?=[ \t]*)(.*?)([ \t]*(?:;.*)?)$")
+
+
+class SystemDef:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.exists = self.path.is_file()
+        self.tf = TextFile(self.path) if self.exists else None
+        self._parse()
+
+    def _parse(self):
+        self.values, self.lines_idx, self.sec_range = {}, {}, None
+        self.localcoord = (320.0, 240.0)
+        if not self.tf:
+            return
+        sec, start = None, None
+        for i, line in enumerate(self.tf.lines):
+            body, _ = split_comment(line)
+            m = SECTION_RE.match(body)
+            if m:
+                if sec == "select info" and self.sec_range is None:
+                    self.sec_range = (start, i)
+                sec = m.group(1).strip().lower()
+                if sec == "select info" and start is None:
+                    start = i
+                continue
+            if "=" in body:
+                k, v = body.split("=", 1)
+                k, v = k.strip().lower(), v.strip()
+                if sec == "select info" and (self.sec_range is None):
+                    self.values.setdefault(k, v)
+                    self.lines_idx.setdefault(k, []).append(i)
+                elif sec == "info" and k == "localcoord":
+                    try:
+                        a, b = [float(x) for x in re.split(r"[,\s]+", v)[:2]]
+                        if a > 0 and b > 0:
+                            self.localcoord = (a, b)
+                    except ValueError:
+                        pass
+        if sec == "select info" and self.sec_range is None and start is not None:
+            self.sec_range = (start, len(self.tf.lines))
+
+    def nums(self, key, n, default, repeat=False):
+        v = self.values.get(key)
+        if v is None:
+            return list(default)
+        parts = [p for p in re.split(r"[,\s]+", v.strip()) if p]
+        out = []
+        for i in range(n):
+            try:
+                out.append(float(parts[i]))
+            except (IndexError, ValueError):
+                if repeat and out:
+                    out.append(out[0])
+                else:
+                    out.append(default[i] if i < len(default) else 0.0)
+        return out
+
+    def cell_mods(self):
+        skip, offsets = set(), {}
+        for k, v in self.values.items():
+            m = re.match(r"^cell\.(\d+)-(\d+)\.(skip|offset)$", k)
+            if not m:
+                continue
+            c, r = int(m.group(1)), int(m.group(2))
+            if m.group(3) == "skip":
+                if v.strip() not in ("0", ""):
+                    skip.add((c, r))
+            else:
+                try:
+                    xs = [float(x) for x in re.split(r"[,\s]+", v.strip())[:2]]
+                    offsets[(c, r)] = (xs[0], xs[1] if len(xs) > 1 else 0.0)
+                except ValueError:
+                    pass
+        return skip, offsets
+
+    def set(self, key, value):
+        key = key.lower()
+        idxs = self.lines_idx.get(key)
+        if idxs:
+            for i in idxs:
+                m = VAL_RE.match(self.tf.lines[i])
+                if m:
+                    self.tf.lines[i] = m.group(1) + value + m.group(3)
+        else:
+            if self.sec_range is None:
+                if self.tf.lines and self.tf.lines[-1] == "":
+                    self.tf.lines.insert(len(self.tf.lines) - 1, "[Select Info]")
+                else:
+                    self.tf.lines.append("[Select Info]")
+                self._parse()
+            s, e = self.sec_range
+            ins = e
+            while ins - 1 > s and not split_comment(self.tf.lines[ins - 1])[0].strip():
+                ins -= 1
+            self.tf.lines.insert(ins, f"{key} = {value}")
+        self._parse()
+
+    def save(self, game_root=None, keep=30):
+        if game_root is not None:
+            make_backup(self.path, game_root, keep)
+        self.tf.save()
+
+
+def compute_cells(L):
+    cells = []
+    for r in range(int(L["rows"])):
+        for c in range(int(L["cols"])):
+            if (c, r) in L.get("skip", ()):
+                continue
+            ox, oy = L.get("offsets", {}).get((c, r), (0.0, 0.0))
+            x = L["pos"][0] + c * (L["cell"][0] + L["spacing"][0]) + ox
+            y = L["pos"][1] + r * (L["cell"][1] + L["spacing"][1]) + oy
+            cells.append((r, c, x, y))
+    return cells
+
+
+def autofit(n, area, ratio, keep_cols=None, square=True):
+    """Best rows/cols/cell size to fit n cells into area=(x,y,w,h)."""
+    ax, ay, aw, ah = area
+    best = None
+    col_range = [keep_cols] if keep_cols else range(1, max(1, n) + 1)
+    for cols in col_range:
+        rows = max(1, math.ceil(n / cols))
+        cw = aw / (cols + (cols - 1) * ratio)
+        chh = ah / (rows + (rows - 1) * ratio)
+        if square:
+            cw = chh = min(cw, chh)
+        size = cw * chh
+        if best is None or size > best[0] + 1e-9:
+            best = (size, rows, cols, cw, chh)
+    _, rows, cols, cw, chh = best
+    cw, chh = max(1, math.floor(cw)), max(1, math.floor(chh))
+    sp = round(min(cw, chh) * ratio)
+    gw = cols * cw + (cols - 1) * sp
+    gh = rows * chh + (rows - 1) * sp
+    px = round(ax + (aw - gw) / 2)
+    py = round(ay + (ah - gh) / 2)
+    return {"rows": rows, "cols": cols, "cell": (cw, chh), "spacing": (sp, sp), "pos": (px, py)}
+
+
+# ============================================================================
+# Archives, analysis and installation
+# ============================================================================
+def safe_rel(name: str) -> str:
+    name = name.replace("\\", "/")
+    parts = [p for p in name.split("/") if p not in ("", ".", "..")]
+    if parts and re.match(r"^[A-Za-z]:$", parts[0]):
+        parts = parts[1:]
+    parts = [re.sub(r'[<>:"|?*\x00-\x1f]', "_", p).rstrip(" .") or "_" for p in parts]
+    return "/".join(parts)
+
+
+def zip_member_name(info) -> str:
+    name = info.filename
+    if not (info.flag_bits & 0x800):
+        try:
+            raw = name.encode("cp437")
+        except UnicodeEncodeError:
+            return name
+        for enc in ("utf-8", "cp932"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+    return name
+
+
+def extract_zip(path, dest: Path):
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            orig = zip_member_name(info)
+            rel = safe_rel(orig)
+            if not rel or any(p.lower() in JUNK_NAMES for p in rel.split("/")):
+                continue
+            target = dest / rel
+            if info.is_dir() or orig.endswith(("/", "\\")):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def extract_tar(path, dest: Path):
+    with tarfile.open(path) as tf:
+        for m in tf.getmembers():
+            rel = safe_rel(m.name)
+            if not rel or not (m.isfile() or m.isdir()):
+                continue
+            target = dest / rel
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(m)
+            if src:
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+
+
+def _run(cmd, timeout=600):
+    kw = {}
+    if IS_WIN:
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **kw)
+
+
+def find_7z():
+    for n in ("7z", "7za", "7zz", "7z.exe"):
+        w = shutil.which(n)
+        if w:
+            return w
+    for p in (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe",
+              r"C:\Program Files\NanaZip\7z.exe"):
+        if Path(p).is_file():
+            return p
+    return None
+
+
+def find_unrar():
+    for n in ("unrar", "UnRAR.exe"):
+        w = shutil.which(n)
+        if w:
+            return w
+    for p in (r"C:\Program Files\WinRAR\UnRAR.exe", r"C:\Program Files (x86)\WinRAR\UnRAR.exe"):
+        if Path(p).is_file():
+            return p
+    return None
+
+
+def _clear_dir(d: Path):
+    for c in list(d.iterdir()):
+        if c.is_dir():
+            shutil.rmtree(c, ignore_errors=True)
+        else:
+            try:
+                c.unlink()
+            except OSError:
+                pass
+
+
+def extract_archive(path, dest: Path, log=print):
+    path = Path(path)
+    dest.mkdir(parents=True, exist_ok=True)
+    if zipfile.is_zipfile(path):
+        extract_zip(path, dest)
+        return
+    try:
+        if tarfile.is_tarfile(path):
+            extract_tar(path, dest)
+            return
+    except (OSError, tarfile.TarError):
+        pass
+    cmds = []
+    sz = find_7z()
+    if sz:
+        cmds.append([sz, "x", "-y", f"-o{dest}", str(path)])
+    if path.suffix.lower() == ".rar":
+        ur = find_unrar()
+        if ur:
+            cmds.append([ur, "x", "-y", "-o+", str(path), str(dest) + os.sep])
+    tar = shutil.which("tar")
+    if tar:
+        cmds.append([tar, "-xf", str(path), "-C", str(dest)])
+    for cmd in cmds:
+        try:
+            r = _run(cmd)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and any(dest.iterdir()):
+            return
+        _clear_dir(dest)
+    raise RuntimeError(
+        f"Could not open '{path.name}'. ZIP files work out of the box; for .7z / .rar please "
+        "install 7-Zip (https://www.7-zip.org) and try again.")
+
+
+def iter_files(root):
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d.lower() not in JUNK_NAMES]
+        for f in fns:
+            if f.lower() in JUNK_NAMES or f.startswith("._"):
+                continue
+            yield Path(dp) / f
+
+
+def extract_nested(root: Path, log=print, depth=2):
+    """If no .def files are present, open archives found inside (one level)."""
+    for _ in range(depth):
+        if any(p.suffix.lower() == ".def" for p in iter_files(root)):
+            return
+        inner = [p for p in iter_files(root) if p.suffix.lower() in ARCHIVE_EXTS]
+        if not inner:
+            return
+        for a in inner:
+            try:
+                extract_archive(a, a.parent / (a.stem + "_extracted"), log)
+                log(f"Opened inner archive {a.name}")
+            except Exception as e:  # noqa: BLE001
+                log(f"Could not open inner archive {a.name}: {e}")
+
+
+class InstallItem:
+    def __init__(self, kind, src_dir, defs, main_def, name, target, loose, source_label):
+        self.kind = kind
+        self.src_dir = Path(src_dir)
+        self.defs = defs
+        self.main_def = main_def
+        self.name = name
+        self.target = target
+        self.loose = loose
+        self.source_label = source_label
+        self.include = True
+        self.parent = None          # stage living inside a character folder
+        self.copy_files = None      # explicit file list for loose stages
+        self.extra = []             # referenced files from outside the stage folder
+        self.final_target = None
+        self.registered = []        # select.def tokens / stage paths after install
+
+    @property
+    def label_kind(self):
+        return "Character" if self.kind == "char" else "Stage"
+
+
+def _resolve_ref(value, def_dir: Path, root: Path, all_files):
+    v = value.replace("\\", "/").strip()
+    while v.startswith("./"):
+        v = v[2:]
+    cands = [def_dir / v, def_dir.parent / v, root / v]
+    if v.lower().startswith("stages/"):
+        cands.append(def_dir / v[7:])
+    for c in cands:
+        if c.is_file():
+            return c
+    base = v.rsplit("/", 1)[-1].lower()
+    for f in all_files:
+        if f.name.lower() == base:
+            return f
+    return None
+
+
+def stage_refs(text):
+    """Yield (line_index, key, value) for file references in a stage def."""
+    for i, line in enumerate(text.split("\n")):
+        body, _ = split_comment(line)
+        if "=" not in body:
+            continue
+        k, v = body.split("=", 1)
+        v = unquote(v)
+        if v and len(v) < 260 and Path(v.replace("\\", "/")).suffix.lower() in STAGE_FILE_EXTS:
+            yield i, k.strip().lower(), v
+
+
+def analyze_source(root, stem, mode="auto", source_label=""):
+    """Find characters and stages inside an extracted archive / folder."""
+    root = Path(root)
+    stem = sanitize_folder(stem)
+    all_files = list(iter_files(root))
+    defs = [p for p in all_files if p.suffix.lower() == ".def"]
+    kinds, inis = {}, {}
+    for p in defs:
+        k, ini = classify_def(read_text_best(p))
+        inis[p] = ini
+        if mode in ("char", "stage") and k in ("char", "stage", "other"):
+            k = mode
+        kinds[p] = k
+    char_defs = sorted([p for p in defs if kinds[p] == "char"],
+                       key=lambda p: (len(p.relative_to(root).parts), str(p).lower()))
+    char_items = []
+    for p in char_defs:
+        d = p.parent
+        owner = next((it for it in char_items if is_within(d, it.src_dir)), None)
+        if owner:
+            owner.defs.append(p.relative_to(owner.src_dir).as_posix())
+            continue
+        loose = d == root or d.name.lower() == "chars"
+        target = stem if loose else sanitize_folder(d.name)
+        char_items.append(InstallItem("char", d, [p.name], p.name, "", target, loose, source_label))
+    for it in char_items:
+        direct = [x for x in it.defs if "/" not in x]
+        pref = [x for x in direct if Path(x).stem.lower() in (it.target.lower(), it.src_dir.name.lower())]
+        it.main_def = pref[0] if pref else sorted(direct or it.defs, key=lambda n: (len(n), n.lower()))[0]
+        info = char_info_from_ini(inis.get(it.src_dir / it.main_def) or IniDoc(""))
+        it.name = info["displayname"] or info["name"] or it.target
+
+    stage_items = []
+    groups = {}
+    for p in sorted([p for p in defs if kinds[p] == "stage"], key=lambda p: str(p).lower()):
+        owner = next((it for it in char_items if is_within(p, it.src_dir)), None)
+        if owner:
+            st = InstallItem("stage", owner.src_dir, [p.relative_to(owner.src_dir).as_posix()],
+                             p.relative_to(owner.src_dir).as_posix(),
+                             unquote(inis[p].get("info", "name", "")) or p.stem,
+                             "", False, source_label)
+            st.parent = owner
+            stage_items.append(st)
+            continue
+        groups.setdefault(p.parent, []).append(p)
+    for d, ps in groups.items():
+        loose = d == root or d.name.lower() in ("stages", "stage")
+        target = stem if loose else sanitize_folder(d.name)
+        if loose and len(ps) == 1 and len(groups) > 1:
+            target = sanitize_folder(ps[0].stem)
+        it = InstallItem("stage", d, [p.name for p in ps], ps[0].name,
+                         unquote(inis[ps[0]].get("info", "name", "")) or ps[0].stem,
+                         target, loose, source_label)
+        if loose:
+            files = set(ps)
+            for f in d.iterdir():
+                if f.is_file() and f.suffix.lower() != ".def" and f.name.lower() not in JUNK_NAMES:
+                    files.add(f)
+        else:
+            files = None
+        extra = []
+        for p in ps:
+            for _, _, v in stage_refs(read_text_best(p)):
+                src = _resolve_ref(v, p.parent, root, all_files)
+                if not src:
+                    continue
+                inside = (src in files) if files is not None else is_within(src, d)
+                if not inside and src not in extra:
+                    extra.append(src)
+        it.copy_files = sorted(files) if files is not None else None
+        it.extra = extra
+        stage_items.append(it)
+    return char_items + stage_items
+
+
+def unique_target(base_dir: Path, name: str) -> str:
+    if not (base_dir / name).exists():
+        return name
+    i = 2
+    while (base_dir / f"{name}_{i}").exists():
+        i += 1
+    return f"{name}_{i}"
+
+
+def _ignore_junk(_d, names):
+    return [n for n in names if n.lower() in JUNK_NAMES or n.startswith("._")]
+
+
+def fix_stage_paths(game: Game, def_path: Path, search_root: Path, backup=False, keep=30):
+    """Rewrite file references in a stage def that no longer resolve.
+    Returns (changed_count, missing_values)."""
+    tf = TextFile(def_path)
+    files = list(iter_files(search_root))
+    changed, missing = 0, []
+    for i, line in enumerate(tf.lines):
+        body, comment = split_comment(line)
+        if "=" not in body:
+            continue
+        key, val = body.split("=", 1)
+        v = unquote(val)
+        if not v or Path(v.replace("\\", "/")).suffix.lower() not in STAGE_FILE_EXTS:
+            continue
+        norm = v.replace("\\", "/")
+        if (def_path.parent / norm).is_file() or (game.root / norm).is_file():
+            continue
+        base = norm.rsplit("/", 1)[-1].lower()
+        found = next((f for f in files if f.name.lower() == base), None)
+        if not found:
+            missing.append(v)
+            continue
+        new = game.rel(found)
+        trail = body[len(body.rstrip()):]
+        prefix = re.match(r"^(\s*[^=]*=[ \t]*)", body).group(1)
+        tf.lines[i] = prefix + new + trail + comment
+        changed += 1
+    if changed:
+        if backup:
+            make_backup(def_path, game.root, keep)
+        tf.save()
+    return changed, missing
+
+
+def install_items(game: Game, items, conflict="rename", log=print, trash=None):
+    """Copy items into the game. conflict: rename | overwrite | merge | skip"""
+    done = []
+    for it in [i for i in items if i.include and i.kind == "char"]:
+        game.chars_dir.mkdir(parents=True, exist_ok=True)
+        name = sanitize_folder(it.target)
+        dest = game.chars_dir / name
+        merge = False
+        if dest.exists():
+            if conflict == "skip":
+                log(f"Skipped character '{name}' (folder already exists).")
+                continue
+            if conflict == "rename":
+                name = unique_target(game.chars_dir, name)
+                dest = game.chars_dir / name
+            elif conflict == "overwrite":
+                (trash or (lambda p: shutil.rmtree(p)))(dest)
+            else:
+                merge = True
+        shutil.copytree(it.src_dir, dest, ignore=_ignore_junk, dirs_exist_ok=merge)
+        it.final_target = name
+        main = it.main_def
+        tok = name if ("/" not in main and Path(main).stem.lower() == name.lower()) else f"{name}/{main}"
+        it.registered = [tok]
+        log(f"Installed character '{it.name}' -> chars/{name}")
+        done.append(it)
+    for it in [i for i in items if i.include and i.kind == "stage"]:
+        if it.parent is not None:
+            if not it.parent.include or not it.parent.final_target:
+                continue
+            folder = game.chars_dir / it.parent.final_target
+            dpath = folder / it.defs[0]
+            if dpath.is_file():
+                fix_stage_paths(game, dpath, folder)
+                it.registered = [game.rel(dpath)]
+                it.final_target = it.parent.final_target
+                log(f"Stage '{it.name}' found inside character folder -> {it.registered[0]}")
+                done.append(it)
+            continue
+        game.stages_dir.mkdir(parents=True, exist_ok=True)
+        name = sanitize_folder(it.target)
+        dest = game.stages_dir / name
+        merge = False
+        if dest.exists():
+            if conflict == "skip":
+                log(f"Skipped stage '{name}' (folder already exists).")
+                continue
+            if conflict == "rename":
+                name = unique_target(game.stages_dir, name)
+                dest = game.stages_dir / name
+            elif conflict == "overwrite":
+                (trash or (lambda p: shutil.rmtree(p)))(dest)
+            else:
+                merge = True
+        if it.copy_files is not None:
+            dest.mkdir(parents=True, exist_ok=True)
+            for f in it.copy_files:
+                shutil.copy2(f, dest / f.name)
+        else:
+            shutil.copytree(it.src_dir, dest, ignore=_ignore_junk, dirs_exist_ok=merge)
+        for f in it.extra:
+            if not (dest / f.name).exists():
+                shutil.copy2(f, dest / f.name)
+        it.final_target = name
+        it.registered = []
+        for d in it.defs:
+            dp = dest / d
+            n, missing = fix_stage_paths(game, dp, dest)
+            if n:
+                log(f"  fixed {n} file path(s) in {d}")
+            for m in missing:
+                log(f"  note: {d} refers to '{m}', which was not included in the archive")
+            it.registered.append(game.rel(dp))
+        log(f"Installed stage '{it.name}' -> stages/{name}")
+        done.append(it)
+    return done
+
+
+# ============================================================================
+# Deleting
+# ============================================================================
+def _rm_readonly(func, p, _exc):
+    try:
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    except OSError:
+        pass
+
+
+def _win_recycle(path: Path) -> bool:
+    from ctypes import wintypes
+    import ctypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort),
+                    ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
+                    ("lpszProgressTitle", wintypes.LPCWSTR)]
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = 3  # FO_DELETE
+    op.pFrom = str(path) + "\0"
+    op.fFlags = 0x40 | 0x10 | 0x04 | 0x400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    return res == 0 and not op.fAnyOperationsAborted and not path.exists()
+
+
+def send_to_trash(path, game_root) -> str:
+    path = Path(path).resolve()
+    if not path.exists():
+        return "already gone"
+    if IS_WIN:
+        try:
+            if _win_recycle(path):
+                return "sent to the Recycle Bin"
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        for cmd in (["gio", "trash", str(path)], ["trash-put", str(path)]):
+            if shutil.which(cmd[0]):
+                try:
+                    _run(cmd, 60)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if not path.exists():
+                    return "moved to the trash"
+    tdir = Path(game_root) / "_manager_trash" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    tdir.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(path), str(tdir / path.name))
+    return f"moved to {tdir}"
+
+
+def delete_path(path, mode, game_root) -> str:
+    path = Path(path)
+    if mode == "permanent":
+        if path.is_dir():
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_rm_readonly)
+            else:
+                shutil.rmtree(path, onerror=_rm_readonly)
+        elif path.exists():
+            path.unlink()
+        return "deleted permanently"
+    return send_to_trash(path, game_root)
+
+
+def stage_delete_targets(game: Game, stage: StageInfo, all_stages):
+    """Files/folders to remove for a stage, without touching files other stages use."""
+    sdir = stage.path.parent
+    if sdir != game.stages_dir and is_within(sdir, game.stages_dir):
+        top = game.stages_dir / Path(game.rel(sdir)).parts[1]
+        others = [s for s in all_stages if s is not stage and is_within(s.path, top)]
+        if not others:
+            return [top]
+    others_refs = set()
+    for s in all_stages:
+        if s is stage:
+            continue
+        for _, _, v in stage_refs(read_text_best(s.path)):
+            r = _resolve_ref(v, s.path.parent, game.root, [])
+            if r:
+                others_refs.add(r.resolve())
+    targets = [stage.path]
+    for _, _, v in stage_refs(read_text_best(stage.path)):
+        r = _resolve_ref(v, stage.path.parent, game.root, [])
+        if r and is_within(r, game.stages_dir) and r.resolve() not in others_refs and r not in targets:
+            targets.append(r)
+    return targets
+
+
+def open_path(p):
+    p = str(p)
+    if IS_WIN:
+        os.startfile(p)  # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", p])
+    else:
+        subprocess.Popen(["xdg-open", p])
+
+
+def open_in_editor(p):
+    if IS_WIN:
+        subprocess.Popen(["notepad.exe", str(p)])
+    else:
+        open_path(p)
+
+
+class PortraitLoader:
+    """Background loader for small portraits (keeps the GUI responsive)."""
+
+    def __init__(self):
+        self.cache = {}
+        self.pending = set()
+        self.q = queue.Queue()
+        self.out = queue.Queue()
+        self.thread = None
+
+    def get(self, key):
+        return self.cache.get(key)
+
+    def request(self, key, sff, act, group, number):
+        if key in self.cache or key in self.pending:
+            return
+        self.pending.add(key)
+        self.q.put((key, sff, act, group, number))
+        if self.thread is None or not self.thread.is_alive():
+            self.thread = threading.Thread(target=self._work, daemon=True)
+            self.thread.start()
+
+    def _work(self):
+        while True:
+            try:
+                key, sff, act, g, n = self.q.get(timeout=5)
+            except queue.Empty:
+                return
+            try:
+                res = load_sff_sprite(sff, g, n, act) if sff else None
+            except Exception:  # noqa: BLE001
+                res = None
+            self.out.put((key, res or False))
+
+    def poll(self) -> bool:
+        changed = False
+        while True:
+            try:
+                key, res = self.out.get_nowait()
+            except queue.Empty:
+                break
+            self.cache[key] = res
+            self.pending.discard(key)
+            changed = True
+        return changed
+
+    def clear(self):
+        self.cache.clear()
+
+
+# ============================================================================
+# GUI
+# ============================================================================
+import tkinter as tk  # noqa: E402
+import tkinter.font as tkfont  # noqa: E402
+from tkinter import filedialog, messagebox, ttk  # noqa: E402
+
+C = {
+    "bg": "#181a20", "panel": "#20232b", "panel2": "#2a2e38", "fg": "#e8e9ee",
+    "muted": "#98a1b3", "accent": "#f2a93b", "accent_hi": "#ffbe5c", "accent2": "#4aa8ff",
+    "danger": "#e5534b", "ok": "#57c785", "warn": "#e9b949", "sel": "#34507c",
+    "entry": "#2b2f3a", "border": "#3a3f4c", "purple": "#a68cff", "canvas": "#0b0d12",
+}
+UI_FONT = "Segoe UI" if IS_WIN else ("Helvetica" if sys.platform == "darwin" else "DejaVu Sans")
+MONO_FONT = "Consolas" if IS_WIN else ("Menlo" if sys.platform == "darwin" else "DejaVu Sans Mono")
+
+
+def setup_style(root):
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+        try:
+            tkfont.nametofont(name).configure(family=UI_FONT, size=10)
+        except tk.TclError:
+            pass
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    st.configure(".", background=C["bg"], foreground=C["fg"], fieldbackground=C["entry"],
+                 bordercolor=C["border"], lightcolor=C["panel2"], darkcolor=C["panel"],
+                 troughcolor=C["panel"], selectbackground=C["sel"], selectforeground="#ffffff",
+                 insertcolor=C["fg"], arrowcolor=C["fg"], focuscolor=C["accent"])
+    st.configure("TFrame", background=C["bg"])
+    st.configure("Card.TFrame", background=C["panel"])
+    st.configure("TLabel", background=C["bg"], foreground=C["fg"])
+    st.configure("Card.TLabel", background=C["panel"])
+    st.configure("Muted.TLabel", foreground=C["muted"])
+    st.configure("Title.TLabel", font=(UI_FONT, 15, "bold"), foreground=C["accent"])
+    st.configure("H.TLabel", font=(UI_FONT, 11, "bold"))
+    st.configure("TButton", background=C["panel2"], foreground=C["fg"], padding=(10, 5), borderwidth=1)
+    st.map("TButton", background=[("pressed", C["sel"]), ("active", "#363b47"), ("disabled", C["panel"])],
+           foreground=[("disabled", "#5f6573")])
+    st.configure("Accent.TButton", background=C["accent"], foreground="#1b1305", font=(UI_FONT, 10, "bold"))
+    st.map("Accent.TButton", background=[("pressed", "#d18b1f"), ("active", C["accent_hi"]),
+                                         ("disabled", "#5a4a2c")])
+    st.configure("Danger.TButton", background="#5b2525")
+    st.map("Danger.TButton", background=[("pressed", "#8a2f2f"), ("active", "#7a2d2d")])
+    st.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
+                 rowheight=24, borderwidth=0)
+    st.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", "#ffffff")])
+    st.configure("Treeview.Heading", background=C["panel2"], foreground=C["muted"], relief="flat",
+                 padding=(6, 4), font=(UI_FONT, 9, "bold"))
+    st.map("Treeview.Heading", background=[("active", "#363b47")])
+    st.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=(8, 6, 8, 0))
+    st.configure("TNotebook.Tab", background=C["panel"], foreground=C["muted"], padding=(20, 8),
+                 font=(UI_FONT, 10, "bold"))
+    st.map("TNotebook.Tab", background=[("selected", C["panel2"])], foreground=[("selected", C["accent"])])
+    st.configure("TLabelframe", background=C["bg"], bordercolor=C["border"])
+    st.configure("TLabelframe.Label", background=C["bg"], foreground=C["accent"], font=(UI_FONT, 10, "bold"))
+    for w in ("TCheckbutton", "TRadiobutton"):
+        st.configure(w, background=C["bg"], foreground=C["fg"])
+        st.map(w, background=[("active", C["bg"])],
+               indicatorcolor=[("selected", C["accent"]), ("!selected", C["entry"])])
+    st.configure("TEntry", fieldbackground=C["entry"], foreground=C["fg"])
+    st.configure("TSpinbox", fieldbackground=C["entry"], foreground=C["fg"], arrowsize=11)
+    st.configure("TCombobox", fieldbackground=C["entry"], foreground=C["fg"], background=C["panel2"])
+    st.map("TCombobox", fieldbackground=[("readonly", C["entry"])], foreground=[("readonly", C["fg"])],
+           selectbackground=[("readonly", C["entry"])], selectforeground=[("readonly", C["fg"])])
+    root.option_add("*TCombobox*Listbox.background", C["entry"])
+    root.option_add("*TCombobox*Listbox.foreground", C["fg"])
+    root.option_add("*TCombobox*Listbox.selectBackground", C["sel"])
+    st.configure("Vertical.TScrollbar", background=C["panel2"], troughcolor=C["bg"], bordercolor=C["bg"],
+                 arrowcolor=C["muted"])
+    st.configure("Horizontal.TScrollbar", background=C["panel2"], troughcolor=C["bg"], bordercolor=C["bg"],
+                 arrowcolor=C["muted"])
+    st.configure("TPanedwindow", background=C["bg"])
+    st.configure("TSeparator", background=C["border"])
+
+
+def center_on(win, parent):
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    try:
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+    except tk.TclError:
+        px = py = 0
+        pw, ph = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"+{max(0, px + (pw - w) // 2)}+{max(0, py + (ph - h) // 3)}")
+
+
+def show_modal(win, parent, focus=None):
+    center_on(win, parent)
+    win.deiconify()
+    try:
+        win.wait_visibility()
+    except tk.TclError:
+        pass
+    try:
+        win.grab_set()
+    except tk.TclError:
+        pass
+    if focus is not None:
+        focus.focus_set()
+    win.wait_window()
+
+
+def make_tree(parent, columns, headings, widths, show="headings", selectmode="extended", stretch=None):
+    frame = ttk.Frame(parent)
+    tree = ttk.Treeview(frame, columns=columns, show=show, selectmode=selectmode)
+    vs = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=vs.set)
+    tree.grid(row=0, column=0, sticky="nsew")
+    vs.grid(row=0, column=1, sticky="ns")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    for c, h, w in zip(columns, headings, widths):
+        tree.heading(c, text=h, command=lambda c=c: tree_sort(tree, c))
+        tree.column(c, width=w, minwidth=40, stretch=(stretch is None or c in stretch))
+    return frame, tree
+
+
+def tree_sort(tree, col):
+    rev = getattr(tree, "_sort_rev", {}).get(col, False)
+    rows = [(tree.set(i, col), i) for i in tree.get_children("")]
+
+    def k(r):
+        m = re.match(r"#?(\d+)", r[0])
+        return (0, int(m.group(1)), "") if m else (1, 0, r[0].lower())
+    rows.sort(key=k, reverse=rev)
+    for n, (_, i) in enumerate(rows):
+        tree.move(i, "", n)
+    tree._sort_rev = {col: not rev}
+
+
+def dark_menu(parent):
+    return tk.Menu(parent, tearoff=0, bg=C["panel2"], fg=C["fg"], activebackground=C["sel"],
+                   activeforeground="#ffffff", bd=0)
+
+
+def _num(s, default=0.0):
+    try:
+        return float(str(s).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def fmtnum(v):
+    v = float(v)
+    return str(int(v)) if v.is_integer() else f"{v:g}"
+
+
+def archive_stem(p: Path) -> str:
+    name = p.name
+    changed = True
+    while changed:
+        changed = False
+        for ext in (".tar", ".zip", ".7z", ".rar", ".gz", ".tgz", ".bz2", ".xz", ".tbz2", ".txz"):
+            if name.lower().endswith(ext) and len(name) > len(ext):
+                name = name[:-len(ext)]
+                changed = True
+    return name
+
+
+class FormDialog(tk.Toplevel):
+    """Small reusable form. fields: dicts with key, label, kind(entry|combo|choice|check|info),
+    value, options, browse(file|dir), help."""
+
+    def __init__(self, parent, title, fields, note=None, ok_text="OK", danger=False, width=470):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=C["bg"])
+        self.transient(parent)
+        self.result = None
+        self.vars, self._maps = {}, {}
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        r = 0
+        if note:
+            ttk.Label(body, text=note, wraplength=width, justify="left").grid(
+                row=r, column=0, columnspan=3, sticky="w", pady=(0, 12))
+            r += 1
+        first = None
+        for f in fields:
+            kind, key = f.get("kind", "entry"), f.get("key")
+            if kind == "info":
+                ttk.Label(body, text=f["label"], style="Muted.TLabel", wraplength=width, justify="left").grid(
+                    row=r, column=0, columnspan=3, sticky="w", pady=(2, 6))
+                r += 1
+                continue
+            if kind == "check":
+                v = tk.BooleanVar(value=bool(f.get("value")))
+                ttk.Checkbutton(body, text=f["label"], variable=v).grid(row=r, column=0, columnspan=3,
+                                                                       sticky="w", pady=3)
+            else:
+                ttk.Label(body, text=f["label"]).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=3)
+                opts = f.get("options", [])
+                if kind == "choice":
+                    pairs = [o if isinstance(o, tuple) else (o, o) for o in opts]
+                    labels = [lbl for _, lbl in pairs]
+                    self._maps[key] = {lbl: val for val, lbl in pairs}
+                    cur = next((lbl for val, lbl in pairs if str(val) == str(f.get("value"))),
+                               labels[0] if labels else "")
+                    v = tk.StringVar(value=cur)
+                    w = ttk.Combobox(body, textvariable=v, values=labels, state="readonly",
+                                     width=f.get("width", 46))
+                elif kind == "combo":
+                    v = tk.StringVar(value=str(f.get("value", "")))
+                    w = ttk.Combobox(body, textvariable=v, values=[str(o) for o in opts], width=f.get("width", 46))
+                else:
+                    v = tk.StringVar(value=str(f.get("value", "")))
+                    w = ttk.Entry(body, textvariable=v, width=f.get("width", 48))
+                w.grid(row=r, column=1, sticky="ew", pady=3)
+                if f.get("browse"):
+                    ttk.Button(body, text="Browse…",
+                               command=lambda v=v, b=f["browse"]: self._browse(v, b)).grid(row=r, column=2, padx=(6, 0))
+                if first is None:
+                    first = w
+            self.vars[key] = v
+            r += 1
+            if f.get("help"):
+                ttk.Label(body, text=f["help"], style="Muted.TLabel", wraplength=width, justify="left").grid(
+                    row=r, column=1, columnspan=2, sticky="w", pady=(0, 4))
+                r += 1
+        body.columnconfigure(1, weight=1)
+        bar = ttk.Frame(self, padding=(16, 0, 16, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text=ok_text, style="Danger.TButton" if danger else "Accent.TButton",
+                   command=self._ok).pack(side="right", padx=(0, 8))
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        show_modal(self, parent, first)
+
+    def _browse(self, var, kind):
+        if kind == "dir":
+            p = filedialog.askdirectory(parent=self, initialdir=var.get() or None)
+        else:
+            p = filedialog.askopenfilename(parent=self, initialdir=str(Path(var.get()).parent) if var.get() else None,
+                                           filetypes=[("DEF files", "*.def"), ("All files", "*.*")])
+        if p:
+            var.set(p)
+
+    def _ok(self):
+        res = {}
+        for k, v in self.vars.items():
+            val = v.get()
+            if k in self._maps:
+                val = self._maps[k].get(val, val)
+            res[k] = val
+        self.result = res
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+class InstallReviewDialog(tk.Toplevel):
+    CONFLICT = [("rename", "Keep both (the new one gets a _2 suffix)"),
+                ("overwrite", "Replace the old folder (old one goes to the Recycle Bin)"),
+                ("merge", "Merge the new files into the old folder"),
+                ("skip", "Skip it")]
+    PLACEMENT = [("end", "Add at the end of the roster"),
+                 ("first_blank", "Fill empty slots first, then add at the end"),
+                 ("none", "Don't add them to the select screen")]
+
+    def __init__(self, app, sources):
+        super().__init__(app)
+        self.withdraw()
+        self.app, self.sources, self.items, self.result = app, sources, [], None
+        self.title("Install — review what was found")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        self.geometry("1040x640")
+        self.mode = tk.StringVar(value="auto")
+        top = ttk.Frame(self, padding=(16, 14, 16, 4))
+        top.pack(fill="x")
+        self.summary = ttk.Label(top, text="", style="H.TLabel")
+        self.summary.pack(anchor="w")
+        modes = ttk.Frame(top)
+        modes.pack(anchor="w", pady=(8, 0))
+        ttk.Label(modes, text="What's inside?").pack(side="left", padx=(0, 10))
+        for val, txt in (("auto", "Detect automatically"), ("char", "Treat everything as characters"),
+                         ("stage", "Treat everything as stages")):
+            ttk.Radiobutton(modes, text=txt, value=val, variable=self.mode, command=self.analyze).pack(side="left", padx=6)
+        mid = ttk.Frame(self, padding=(16, 6))
+        mid.pack(fill="both", expand=True)
+        frame, self.tree = make_tree(
+            mid, ("use", "type", "name", "target", "def", "source", "status"),
+            ("Install", "Type", "Name", "Will be installed to", "Def file", "From", "Status"),
+            (64, 86, 170, 250, 150, 170, 140))
+        frame.pack(fill="both", expand=True)
+        self.tree.tag_configure("off", foreground="#6c7282")
+        self.tree.tag_configure("warn", foreground=C["warn"])
+        self.tree.bind("<Double-1>", lambda e: self.edit_item())
+        tb = ttk.Frame(mid)
+        tb.pack(fill="x", pady=(6, 0))
+        ttk.Button(tb, text="Include / Exclude", command=self.toggle).pack(side="left")
+        ttk.Button(tb, text="Rename Folder…", command=self.rename).pack(side="left", padx=6)
+        ttk.Button(tb, text="Choose Def File…", command=self.choose_def).pack(side="left")
+        ttk.Label(tb, text="Tip: double-click a row to change it.", style="Muted.TLabel").pack(side="right")
+
+        opts = ttk.LabelFrame(self, text="Options", padding=10)
+        opts.pack(fill="x", padx=16, pady=6)
+        s = app.settings
+        self.placement = tk.StringVar()
+        self.conflict = tk.StringVar()
+        self.add_stages = tk.BooleanVar(value=True)
+        self.home_stage = tk.BooleanVar(value=True)
+        ttk.Label(opts, text="New characters:").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(opts, state="readonly", width=46, textvariable=self.placement,
+                          values=[lbl for _, lbl in self.PLACEMENT])
+        cb.grid(row=0, column=1, sticky="w", padx=8, pady=2)
+        self.placement.set(dict(self.PLACEMENT).get(s.get("add_position", "end"), self.PLACEMENT[0][1]))
+        ttk.Label(opts, text="If the folder already exists:").grid(row=1, column=0, sticky="w")
+        cb2 = ttk.Combobox(opts, state="readonly", width=46, textvariable=self.conflict,
+                           values=[lbl for _, lbl in self.CONFLICT])
+        cb2.grid(row=1, column=1, sticky="w", padx=8, pady=2)
+        self.conflict.set(self.CONFLICT[0][1])
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.refill())
+        ttk.Checkbutton(opts, text="Add new stages to the stage select list ([ExtraStages])",
+                        variable=self.add_stages).grid(row=0, column=2, sticky="w", padx=(20, 0))
+        ttk.Checkbutton(opts, text="Use a stage that came with a character as its home stage",
+                        variable=self.home_stage).grid(row=1, column=2, sticky="w", padx=(20, 0))
+        if app.select_dirty:
+            ttk.Label(opts, text="Note: select.def is saved right after installing, together with your other "
+                                 "unsaved roster changes (a backup is made first).",
+                      style="Muted.TLabel").grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        bar = ttk.Frame(self, padding=(16, 4, 16, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Install", style="Accent.TButton", command=self.ok).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.analyze()
+        show_modal(self, app)
+
+    def analyze(self):
+        self.items = []
+        for label, root, stem in self.sources:
+            try:
+                self.items += analyze_source(root, stem, self.mode.get(), label)
+            except Exception as e:  # noqa: BLE001
+                self.app.log(f"Could not read {label}: {e}", "err")
+        self.refill()
+
+    def _conflict_value(self):
+        return {lbl: v for v, lbl in self.CONFLICT}.get(self.conflict.get(), "rename")
+
+    def refill(self):
+        sel = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        game = self.app.game
+        nc = sum(1 for i in self.items if i.kind == "char")
+        ns = len(self.items) - nc
+        if not self.items:
+            self.summary.configure(text="No characters or stages were found. Try 'Treat everything as characters' "
+                                        "or 'Treat everything as stages'.")
+        else:
+            self.summary.configure(text=f"Found {nc} character(s) and {ns} stage(s) in {len(self.sources)} source(s)")
+        conflict = self._conflict_value()
+        for n, it in enumerate(self.items):
+            tags = () if it.include else ("off",)
+            if it.kind == "stage" and it.parent is not None:
+                target = f"inside chars/{it.parent.target}/"
+                status = "stays in character folder"
+            else:
+                base = game.chars_dir if it.kind == "char" else game.stages_dir
+                target = f"{'chars' if it.kind == 'char' else 'stages'}/{it.target}/"
+                if (base / it.target).exists():
+                    status = {"rename": f"exists → {unique_target(base, it.target)}", "overwrite": "exists → replace",
+                              "merge": "exists → merge", "skip": "exists → skip"}[conflict]
+                    tags = tags + ("warn",)
+                else:
+                    status = "new folder" if it.loose else "new"
+                if it.loose:
+                    target += "  (folder created)"
+            if not game.is_ikemen and any(ord(ch) > 127 for ch in it.target):
+                status += " ⚠ non-English name"
+                tags = tags + ("warn",)
+            self.tree.insert("", "end", iid=str(n), tags=tags, values=(
+                "✔" if it.include else "✖", it.label_kind, it.name, target,
+                it.main_def if it.kind == "char" else ", ".join(it.defs), it.source_label, status))
+        for i in sel:
+            if self.tree.exists(i):
+                self.tree.selection_add(i)
+
+    def _sel(self):
+        return [self.items[int(i)] for i in self.tree.selection()]
+
+    def toggle(self):
+        for it in self._sel():
+            it.include = not it.include
+        self.refill()
+
+    def rename(self):
+        its = [i for i in self._sel() if i.parent is None]
+        if len(its) != 1:
+            messagebox.showinfo("Rename", "Select one character or stage first.", parent=self)
+            return
+        it = its[0]
+        r = FormDialog(self, "Rename folder", [{"key": "name", "label": "Folder name", "value": it.target}]).result
+        if r and r["name"].strip():
+            it.target = sanitize_folder(r["name"])
+            self.refill()
+
+    def choose_def(self):
+        its = [i for i in self._sel() if i.kind == "char"]
+        if len(its) != 1:
+            messagebox.showinfo("Def file", "Select one character first.", parent=self)
+            return
+        it = its[0]
+        r = FormDialog(self, "Choose def file", [
+            {"key": "d", "label": "Def file used in select.def", "kind": "choice", "options": it.defs,
+             "value": it.main_def}]).result
+        if r:
+            it.main_def = r["d"]
+            self.refill()
+
+    def edit_item(self):
+        its = self._sel()
+        if len(its) != 1:
+            return
+        it = its[0]
+        fields = [{"key": "inc", "label": "Install this item", "kind": "check", "value": it.include}]
+        if it.parent is None:
+            fields.append({"key": "name", "label": "Folder name", "value": it.target})
+        if it.kind == "char" and len(it.defs) > 1:
+            fields.append({"key": "d", "label": "Def file", "kind": "choice", "options": it.defs, "value": it.main_def})
+        r = FormDialog(self, f"{it.label_kind}: {it.name}", fields).result
+        if r:
+            it.include = r["inc"]
+            if "name" in r and r["name"].strip():
+                it.target = sanitize_folder(r["name"])
+            if "d" in r:
+                it.main_def = r["d"]
+            self.refill()
+
+    def ok(self):
+        if not any(i.include for i in self.items):
+            messagebox.showinfo("Install", "Nothing is selected to install.", parent=self)
+            return
+        self.result = {"items": self.items, "conflict": self._conflict_value(),
+                       "placement": {lbl: v for v, lbl in self.PLACEMENT}.get(self.placement.get(), "end"),
+                       "add_stages": self.add_stages.get(), "home_stage": self.home_stage.get()}
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+class AddCharDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.withdraw()
+        self.app, self.result = app, None
+        self.title("Add characters to the select screen")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        self.geometry("760x600")
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        ttk.Label(row, text="Search:").pack(side="left")
+        self.q = tk.StringVar()
+        e = ttk.Entry(row, textvariable=self.q, width=30)
+        e.pack(side="left", padx=6)
+        self.hide_used = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="Hide characters already on the select screen", variable=self.hide_used,
+                        command=self.fill).pack(side="left", padx=10)
+        self.q.trace_add("write", lambda *a: self.fill())
+        frame, self.tree = make_tree(body, ("name", "folder", "author"), ("Name", "Folder", "Author"), (220, 260, 160))
+        frame.pack(fill="both", expand=True, pady=8)
+        self.tree.bind("<Double-1>", lambda e: self.ok())
+        opt = ttk.LabelFrame(body, text="Where", padding=8)
+        opt.pack(fill="x")
+        self.placement = tk.StringVar(value="after" if app.selected_top_slots() else "end")
+        for v, t in (("after", "After the selected slot"), ("first_blank", "Into empty slots first"),
+                     ("end", "At the end")):
+            ttk.Radiobutton(opt, text=t, value=v, variable=self.placement).pack(side="left", padx=6)
+        opt2 = ttk.LabelFrame(body, text="Share a slot (Ikemen GO)", padding=8)
+        opt2.pack(fill="x", pady=(6, 0))
+        self.share = tk.StringVar(value="no")
+        state = "normal" if app.game and app.game.is_ikemen else "disabled"
+        ttk.Radiobutton(opt2, text="Each character gets its own slot", value="no", variable=self.share).pack(anchor="w")
+        ttk.Radiobutton(opt2, text="Put all chosen characters together in ONE new slot", value="one",
+                        variable=self.share, state=state).pack(anchor="w")
+        sel_ok = state == "normal" and len(app.selected_top_slots()) == 1
+        ttk.Radiobutton(opt2, text="Add them into the selected slot (they share it with what's there)",
+                        value="into", variable=self.share, state="normal" if sel_ok else "disabled").pack(anchor="w")
+        srow = ttk.Frame(body)
+        srow.pack(fill="x", pady=(8, 0))
+        ttk.Label(srow, text="Home stage (optional):").pack(side="left")
+        self.stage = tk.StringVar(value="")
+        ttk.Combobox(srow, textvariable=self.stage, width=50,
+                     values=[""] + [s.relpath for s in app.stages]).pack(side="left", padx=6)
+        bar = ttk.Frame(self, padding=(14, 0, 14, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Add", style="Accent.TButton", command=self.ok).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.fill()
+        show_modal(self, app, e)
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        usage = self.app.char_usage()
+        q = self.q.get().strip().lower()
+        for n, ci in enumerate(self.app.chars):
+            if self.hide_used.get() and usage.get(id(ci)):
+                continue
+            if q and q not in f"{ci.name} {ci.folder} {ci.info.get('author', '')}".lower():
+                continue
+            self.tree.insert("", "end", iid=str(n), values=(ci.name, ci.folder, ci.info.get("author", "")))
+
+    def ok(self):
+        chars = [self.app.chars[int(i)] for i in self.tree.selection()]
+        if not chars:
+            messagebox.showinfo("Add", "Pick at least one character.", parent=self)
+            return
+        self.result = {"chars": chars, "placement": self.placement.get(), "share": self.share.get(),
+                       "stage": self.stage.get().strip()}
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+class AutoFitDialog(tk.Toplevel):
+    def __init__(self, app, L, n_slots):
+        super().__init__(app)
+        self.withdraw()
+        self.app, self.L, self.res = app, L, None
+        self.title("Auto-fit the select grid")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        cells = compute_cells(L)
+        lw, lh = L["localcoord"]
+        if cells:
+            x0 = min(c[2] for c in cells)
+            y0 = min(c[3] for c in cells)
+            x1 = max(c[2] for c in cells) + L["cell"][0]
+            y1 = max(c[3] for c in cells) + L["cell"][1]
+        else:
+            x0, y0, x1, y1 = lw * 0.1, lh * 0.6, lw * 0.9, lh * 0.95
+        sp = L["spacing"][0] / max(1.0, L["cell"][0]) * 100
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Pick how many slots you need and the screen area the grid may use. "
+                             "The tool finds the biggest cells that fit.", wraplength=460,
+                  justify="left").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        self.v = {}
+        specs = [("n", "Slots needed", max(1, n_slots)), ("sp", "Spacing (% of cell)", round(sp)),
+                 ("x", "Area left (X)", round(x0)), ("y", "Area top (Y)", round(y0)),
+                 ("w", "Area width", round(x1 - x0)), ("h", "Area height", round(y1 - y0))]
+        for k, (key, label, val) in enumerate(specs):
+            r, c = 1 + k // 2, (k % 2) * 2
+            ttk.Label(body, text=label).grid(row=r, column=c, sticky="w", padx=(0, 8), pady=3)
+            var = tk.StringVar(value=str(val))
+            ttk.Spinbox(body, from_=-9999, to=99999, textvariable=var, width=8).grid(row=r, column=c + 1, sticky="w",
+                                                                                   padx=(0, 18))
+            var.trace_add("write", lambda *a: self.compute())
+            self.v[key] = var
+        prow = ttk.Frame(body)
+        prow.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 2))
+        ttk.Label(prow, text="Quick area:").pack(side="left", padx=(0, 6))
+        cur = (round(x0), round(y0), round(x1 - x0), round(y1 - y0))
+        presets = [("Current grid", cur), ("Lower third", (lw * .2, lh * .64, lw * .6, lh * .30)),
+                   ("Lower half", (lw * .16, lh * .5, lw * .68, lh * .45)),
+                   ("Center band", (lw * .22, lh * .25, lw * .56, lh * .5)),
+                   ("Full width, bottom", (lw * .03, lh * .58, lw * .94, lh * .38))]
+        for name, area in presets:
+            ttk.Button(prow, text=name, command=lambda a=area: self._preset(a)).pack(side="left", padx=2)
+        self.keep_cols = tk.BooleanVar(value=False)
+        self.square = tk.BooleanVar(value=True)
+        self.scale_p = tk.BooleanVar(value=True)
+        for i, (var, txt) in enumerate(((self.keep_cols, f"Keep the current number of columns ({int(L['cols'])})"),
+                                        (self.square, "Square cells"),
+                                        (self.scale_p, "Scale portraits together with the cells"))):
+            ttk.Checkbutton(body, text=txt, variable=var, command=self.compute).grid(
+                row=5 + i, column=0, columnspan=4, sticky="w", pady=2)
+        self.out = ttk.Label(body, text="", style="H.TLabel")
+        self.out.grid(row=8, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        bar = ttk.Frame(self, padding=(16, 0, 16, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Apply to preview", style="Accent.TButton", command=self.apply).pack(side="right", padx=8)
+        self.compute()
+        show_modal(self, app)
+
+    def _preset(self, area):
+        for k, v in zip(("x", "y", "w", "h"), area):
+            self.v[k].set(str(round(v)))
+
+    def compute(self):
+        if not hasattr(self, "out"):
+            return
+        try:
+            n = max(1, int(_num(self.v["n"].get(), 1)))
+            area = tuple(max(1.0, _num(self.v[k].get(), 1)) if k in "wh" else _num(self.v[k].get(), 0)
+                         for k in ("x", "y", "w", "h"))
+            ratio = max(0.0, _num(self.v["sp"].get(), 10) / 100)
+            self.res = autofit(n, area, ratio, int(self.L["cols"]) if self.keep_cols.get() else None,
+                               self.square.get())
+            r = self.res
+            self.out.configure(text=f"{r['rows']} rows × {r['cols']} columns = {r['rows'] * r['cols']} cells, "
+                                    f"cell {r['cell'][0]}×{r['cell'][1]}, spacing {r['spacing'][0]}")
+        except (ValueError, ZeroDivisionError):
+            self.res = None
+
+    def apply(self):
+        if self.res:
+            self.app.apply_layout(self.res, self.scale_p.get())
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+class BackupsDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.withdraw()
+        self.app = app
+        self.title("Backups")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        self.geometry("640x420")
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Every time select.def or system.def is saved, the previous version is copied "
+                             "here first. Pick one to restore it.", wraplength=600,
+                  style="Muted.TLabel").pack(anchor="w")
+        frame, self.tree = make_tree(body, ("file", "date", "size"), ("Backup", "Saved", "Size"), (300, 180, 90),
+                                     selectmode="browse")
+        frame.pack(fill="both", expand=True, pady=8)
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Restore Selected", style="Accent.TButton", command=self.restore).pack(side="right", padx=8)
+        ttk.Button(bar, text="Open Backup Folder", command=lambda: app.safe_open(app.game.backups_dir)).pack(side="left")
+        self.fill()
+        show_modal(self, app)
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        d = self.app.game.backups_dir
+        if not d.is_dir():
+            return
+        for p in sorted(d.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if p.is_file():
+                st = p.stat()
+                self.tree.insert("", "end", iid=str(p), values=(
+                    p.name, datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    f"{st.st_size / 1024:.1f} KB"))
+
+    def restore(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        src = Path(sel[0])
+        g = self.app.game
+        target = None
+        for p in (g.select_def, g.system_def):
+            if src.name.lower().startswith(p.stem.lower() + "_") and src.suffix.lower() == p.suffix.lower():
+                target = p
+                break
+        if target is None:
+            messagebox.showerror("Restore", "Can't tell which file this backup belongs to.", parent=self)
+            return
+        if not messagebox.askyesno("Restore backup", f"Replace\n{target}\nwith\n{src.name}?\n\n"
+                                   "The current file is backed up first.", parent=self):
+            return
+        make_backup(target, g.root, self.app.settings.get("max_backups", 30))
+        shutil.copy2(src, target)
+        self.app.log(f"Restored {target.name} from {src.name}", "ok")
+        self.app.load_game_files(ask=False)
+        self.fill()
+
+
+# ============================================================================
+# Main window
+# ============================================================================
+LAYOUT_SPECS = [
+    ("rows", "Rows", 1, 1, 400, 1), ("cols", "Columns", 1, 1, 400, 1),
+    ("pos_x", "Grid X", 0, -9999, 9999, 1), ("pos_y", "Grid Y", 0, -9999, 9999, 1),
+    ("cell_w", "Cell width", 27, 1, 2000, 1), ("cell_h", "Cell height", 27, 1, 2000, 1),
+    ("sp_x", "Spacing X", 2, -500, 2000, 1), ("sp_y", "Spacing Y", 2, -500, 2000, 1),
+    ("po_x", "Portrait X", 0, -2000, 2000, 1), ("po_y", "Portrait Y", 0, -2000, 2000, 1),
+    ("ps_x", "Portrait scale X", 1, 0.01, 100, 0.05), ("ps_y", "Portrait scale Y", 1, 0.01, 100, 0.05),
+]
+GUIDE_KEYS = [("p1.face.offset", "P1 portrait"), ("p2.face.offset", "P2 portrait"),
+              ("p1.name.offset", "P1 name"), ("p2.name.offset", "P2 name"), ("title.offset", "Title")]
+
+
+class App(tk.Tk):
+    def __init__(self, files=None):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("1500x940")
+        self.minsize(1150, 720)
+        self.configure(bg=C["bg"])
+        self.settings = Settings.load()
+        setup_style(self)
+        self.game = None
+        self.select = None
+        self.sysdef = None
+        self.chars, self.stages = [], []
+        self.char_by_key, self.stage_by_key = {}, {}
+        self.select_dirty = False
+        self.layout_dirty = False
+        self.undo_stack, self.redo_stack = [], []
+        self.portraits = PortraitLoader()
+        self._photo_cache = {}
+        self._detail_photo = None
+        self._detail_ci = None
+        self._preview_job = None
+        self._cell_hits = []
+        self._slot_iids = []
+        self._tree_objs = {}
+        self._fixed = {"localcoord": (320.0, 240.0), "skip": set(), "offsets": {}, "portrait_spr": (9000, 0),
+                       "guides": {}}
+        self._layout_loading = False
+        self._pv_drag = None
+        self._drag_iid = None
+        self._dragging = False
+        self.slot_style = "classic"
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._bind_keys()
+        self.after(150, self._poll)
+        last = self.settings.get("last_game")
+        if last and Path(last).is_dir():
+            self.after(60, lambda: self.open_game(last, ask=False))
+        else:
+            self.after(300, self._welcome)
+        if files:
+            self.after(700, lambda: self._run_install([Path(f) for f in files]))
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=(14, 10, 14, 2))
+        top.pack(fill="x")
+        ttk.Label(top, text="Roster Manager", style="Title.TLabel").pack(side="left")
+        ttk.Label(top, text="  for Ikemen GO & MUGEN", style="Muted.TLabel").pack(side="left", pady=(6, 0))
+        ttk.Button(top, text="Settings", command=self.open_settings).pack(side="right", padx=3)
+        ttk.Button(top, text="Paths…", command=self.open_paths).pack(side="right", padx=3)
+        ttk.Button(top, text="Open Game Folder…", command=self.choose_game).pack(side="right", padx=3)
+        self.save_btn = ttk.Button(top, text="Save Changes", style="Accent.TButton", command=self.save_all,
+                                   state="disabled")
+        self.save_btn.pack(side="right", padx=(3, 12))
+        info = ttk.Frame(self, padding=(14, 0, 14, 6))
+        info.pack(fill="x")
+        self.game_var = tk.StringVar(value="No game folder yet — click “Open Game Folder…” and choose the folder "
+                                           "that has chars/, stages/ and data/ in it.")
+        ttk.Label(info, textvariable=self.game_var, style="Muted.TLabel").pack(side="left")
+
+        outer = ttk.PanedWindow(self, orient="vertical")
+        outer.pack(fill="both", expand=True, padx=8)
+        self.nb = ttk.Notebook(outer)
+        self.tab_chars = ttk.Frame(self.nb, padding=10)
+        self.tab_stages = ttk.Frame(self.nb, padding=10)
+        self.tab_select = ttk.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_chars, text="  Characters  ")
+        self.nb.add(self.tab_stages, text="  Stages  ")
+        self.nb.add(self.tab_select, text="  Select Screen  ")
+        outer.add(self.nb, weight=5)
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self.schedule_preview(30))
+        logf = ttk.Frame(outer)
+        outer.add(logf, weight=1)
+        self.log_text = tk.Text(logf, height=5, bg=C["panel"], fg=C["muted"], relief="flat", wrap="word",
+                                font=(MONO_FONT, 9), state="disabled", bd=0, padx=8, pady=6,
+                                highlightthickness=0)
+        ls = ttk.Scrollbar(logf, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=ls.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        ls.pack(side="right", fill="y")
+        for tag, col in (("err", C["danger"]), ("ok", C["ok"]), ("warn", C["warn"])):
+            self.log_text.tag_configure(tag, foreground=col)
+        status = ttk.Frame(self, padding=(14, 3))
+        status.pack(fill="x")
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(status, textvariable=self.status_var, style="Muted.TLabel").pack(side="left")
+        self.dirty_var = tk.StringVar(value="")
+        tk.Label(status, textvariable=self.dirty_var, bg=C["bg"], fg=C["warn"],
+                 font=(UI_FONT, 9, "bold")).pack(side="right")
+        self._build_chars_tab()
+        self._build_stages_tab()
+        self._build_select_tab()
+
+    def _toolbar(self, parent, buttons):
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(0, 8))
+        for b in buttons:
+            if b is None:
+                ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+                continue
+            text, cmd = b[0], b[1]
+            style = b[2] if len(b) > 2 else "TButton"
+            ttk.Button(bar, text=text, command=cmd, style=style).pack(side="left", padx=(0, 5))
+        return bar
+
+    def _build_chars_tab(self):
+        f = self.tab_chars
+        bar = self._toolbar(f, [
+            ("Install Archive(s)…", self.install_archives, "Accent.TButton"),
+            ("Install from Folder…", self.install_folder), None,
+            ("Add to Select Screen", self.chars_add_to_roster),
+            ("Remove from Select Screen", self.chars_remove_from_roster), None,
+            ("Delete Character…", self.chars_delete, "Danger.TButton"), None,
+            ("Open Folder", self.chars_open_folder), ("Refresh", self.refresh_all)])
+        self.char_filter = tk.StringVar()
+        e = ttk.Entry(bar, textvariable=self.char_filter, width=24)
+        e.pack(side="right")
+        ttk.Label(bar, text="Search").pack(side="right", padx=6)
+        self.char_filter.trace_add("write", lambda *a: self.fill_char_tree())
+        pane = ttk.PanedWindow(f, orient="horizontal")
+        pane.pack(fill="both", expand=True)
+        left = ttk.Frame(pane)
+        pane.add(left, weight=3)
+        frame, self.char_tree = make_tree(left, ("name", "folder", "author", "slots"),
+                                          ("Name", "Folder (chars/…)", "Author", "On select screen"),
+                                          (220, 230, 150, 160))
+        frame.pack(fill="both", expand=True)
+        self.char_tree.tag_configure("unused", foreground=C["muted"])
+        self.char_tree.bind("<<TreeviewSelect>>", lambda e: self.on_char_select())
+        self.char_tree.bind("<Double-1>", lambda e: self.chars_open_folder())
+        self.char_tree.bind("<Delete>", lambda e: self.chars_delete())
+        self.char_tree.bind("<Button-3>", self._char_menu)
+        self.char_count = ttk.Label(left, text="", style="Muted.TLabel")
+        self.char_count.pack(anchor="w", pady=(6, 0))
+        right = ttk.Frame(pane, style="Card.TFrame", padding=12)
+        pane.add(right, weight=1)
+        self.detail_canvas = tk.Canvas(right, width=250, height=250, bg=C["canvas"], highlightthickness=0)
+        self.detail_canvas.pack(pady=(0, 10))
+        self.detail_text = tk.Text(right, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word", height=14,
+                                   font=(UI_FONT, 10), bd=0, highlightthickness=0, width=34)
+        self.detail_text.pack(fill="both", expand=True)
+        self.detail_text.tag_configure("k", foreground=C["muted"])
+        self.detail_text.tag_configure("h", foreground=C["accent"], font=(UI_FONT, 12, "bold"))
+        self.detail_text.configure(state="disabled")
+
+    def _build_stages_tab(self):
+        f = self.tab_stages
+        bar = self._toolbar(f, [
+            ("Install Archive(s)…", self.install_archives, "Accent.TButton"),
+            ("Install from Folder…", self.install_folder), None,
+            ("Add to Stage Select", self.stages_add), ("Remove from Stage Select", self.stages_remove), None,
+            ("Delete Stage…", self.stages_delete, "Danger.TButton"), None,
+            ("Fix File Paths", self.stages_fix), ("Open Folder", self.stages_open_folder),
+            ("Refresh", self.refresh_all)])
+        self.stage_filter = tk.StringVar()
+        e = ttk.Entry(bar, textvariable=self.stage_filter, width=24)
+        e.pack(side="right")
+        ttk.Label(bar, text="Search").pack(side="right", padx=6)
+        self.stage_filter.trace_add("write", lambda *a: self.fill_stage_tree())
+        pane = ttk.PanedWindow(f, orient="horizontal")
+        pane.pack(fill="both", expand=True)
+        left = ttk.Frame(pane)
+        pane.add(left, weight=3)
+        frame, self.stage_tree = make_tree(left, ("name", "path", "author", "select", "used"),
+                                           ("Name", "Def file", "Author", "In stage select", "Home stage of"),
+                                           (220, 300, 140, 120, 120))
+        frame.pack(fill="both", expand=True)
+        self.stage_tree.tag_configure("unused", foreground=C["muted"])
+        self.stage_tree.bind("<<TreeviewSelect>>", lambda e: self.on_stage_select())
+        self.stage_tree.bind("<Delete>", lambda e: self.stages_delete())
+        self.stage_count = ttk.Label(left, text="", style="Muted.TLabel")
+        self.stage_count.pack(anchor="w", pady=(6, 0))
+        right = ttk.Frame(pane, style="Card.TFrame", padding=12)
+        pane.add(right, weight=1)
+        self.stage_text = tk.Text(right, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word",
+                                  font=(UI_FONT, 10), bd=0, highlightthickness=0, width=36)
+        self.stage_text.pack(fill="both", expand=True)
+        self.stage_text.tag_configure("k", foreground=C["muted"])
+        self.stage_text.tag_configure("h", foreground=C["accent"], font=(UI_FONT, 12, "bold"))
+        self.stage_text.tag_configure("bad", foreground=C["danger"])
+        self.stage_text.tag_configure("good", foreground=C["ok"])
+        self.stage_text.configure(state="disabled")
+
+    def _build_select_tab(self):
+        f = self.tab_select
+        pane = ttk.PanedWindow(f, orient="horizontal")
+        pane.pack(fill="both", expand=True)
+        left = ttk.Frame(pane)
+        right = ttk.Frame(pane)
+        pane.add(left, weight=2)
+        pane.add(right, weight=3)
+        hdr = ttk.Frame(left)
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Roster  (select.def)", style="H.TLabel").pack(side="left")
+        self.roster_info = ttk.Label(hdr, text="", style="Muted.TLabel")
+        self.roster_info.pack(side="right")
+        for row in (
+            [("▲", lambda: self.roster_move(-1)), ("▼", lambda: self.roster_move(1)),
+             ("Add Character…", self.roster_add_dialog, "Accent.TButton"), ("Add Empty Slot", self.roster_add_blank),
+             ("Add Random", self.roster_add_random)],
+            [("Edit…", self.roster_edit), ("Make Empty", self.roster_make_blank), ("Remove", self.roster_remove),
+             None, ("Share One Slot", self.roster_group), ("Split Slot", self.roster_ungroup)],
+            [("Undo", self.undo), ("Redo", self.redo), ("Reload from Disk", self.revert_select),
+             ("Open in Notepad", lambda: self.game and open_in_editor(self.game.select_def)),
+             ("Backups…", self.backups_dialog)],
+        ):
+            bar = ttk.Frame(left)
+            bar.pack(fill="x", pady=(6, 0))
+            for b in row:
+                if b is None:
+                    ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6)
+                    continue
+                ttk.Button(bar, text=b[0], command=b[1], style=b[2] if len(b) > 2 else "TButton").pack(
+                    side="left", padx=(0, 4))
+        frame, self.roster_tree = make_tree(left, ("cell", "type", "entry", "stage", "params"),
+                                            ("Cell", "Type", "Character / entry", "Stage", "Parameters"),
+                                            (78, 86, 240, 150, 150), show="tree headings")
+        self.roster_tree.heading("#0", text="#")
+        self.roster_tree.column("#0", width=70, minwidth=50, stretch=False)
+        for c in ("cell", "type", "entry", "stage", "params"):
+            self.roster_tree.heading(c, command=lambda: None)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
+        rt = self.roster_tree
+        rt.tag_configure("missing", foreground=C["danger"])
+        rt.tag_configure("blank", foreground="#6c7282")
+        rt.tag_configure("random", foreground=C["accent"])
+        rt.tag_configure("group", foreground=C["purple"])
+        rt.tag_configure("overflow", background="#3a1c1c")
+        rt.bind("<<TreeviewSelect>>", lambda e: self.schedule_preview(30))
+        rt.bind("<Double-1>", lambda e: self.roster_edit())
+        rt.bind("<Delete>", lambda e: self.roster_remove())
+        rt.bind("<ButtonPress-1>", self._rt_press, add="+")
+        rt.bind("<B1-Motion>", self._rt_motion, add="+")
+        rt.bind("<ButtonRelease-1>", self._rt_release, add="+")
+        rt.bind("<Button-3>", self._roster_menu)
+        ttk.Label(left, text="Drag rows to reorder • drag a character onto a shared slot to add it there",
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+
+        opts = ttk.Frame(right)
+        opts.pack(fill="x")
+        ttk.Label(opts, text="Select screen preview", style="H.TLabel").pack(side="left")
+        self.v_show_p = tk.BooleanVar(value=self.settings.get("show_portraits", True))
+        self.v_fit_p = tk.BooleanVar(value=self.settings.get("fit_portraits", True))
+        self.v_names = tk.BooleanVar(value=self.settings.get("show_names", True))
+        self.v_guides = tk.BooleanVar(value=self.settings.get("show_guides", True))
+        for var, txt in ((self.v_guides, "Guides"), (self.v_names, "Names"), (self.v_fit_p, "Fit portraits to cells"),
+                         (self.v_show_p, "Portraits")):
+            ttk.Checkbutton(opts, text=txt, variable=var, command=self._preview_opts_changed).pack(side="right", padx=6)
+        self.pcanvas = tk.Canvas(right, bg=C["canvas"], highlightthickness=0, height=420)
+        self.pcanvas.pack(fill="both", expand=True, pady=(6, 4))
+        self.pcanvas.bind("<Configure>", lambda e: self.schedule_preview(80))
+        self.pcanvas.bind("<ButtonPress-1>", self._pv_press)
+        self.pcanvas.bind("<B1-Motion>", self._pv_motion)
+        self.pcanvas.bind("<ButtonRelease-1>", self._pv_release)
+        self.pcanvas.bind("<Double-1>", lambda e: self.roster_edit())
+        self.pcanvas.bind("<Button-3>", self._pv_menu)
+        self.cap_label = tk.Label(right, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
+                                  anchor="w", justify="left")
+        self.cap_label.pack(fill="x")
+        form = ttk.LabelFrame(right, text="Select grid  —  system.def [Select Info]", padding=(10, 6))
+        form.pack(fill="x", pady=(6, 0))
+        self.lv = {}
+        for i, (key, label, default, lo, hi, inc) in enumerate(LAYOUT_SPECS):
+            r, c = i // 4, (i % 4) * 2
+            ttk.Label(form, text=label).grid(row=r, column=c, sticky="e", padx=(6, 4), pady=2)
+            v = tk.StringVar(value=fmtnum(default))
+            ttk.Spinbox(form, from_=lo, to=hi, increment=inc, textvariable=v, width=7).grid(
+                row=r, column=c + 1, sticky="w", pady=2)
+            v.trace_add("write", self._on_layout_change)
+            self.lv[key] = v
+        self.lv_showempty = tk.BooleanVar(value=False)
+        self.lv_moveempty = tk.BooleanVar(value=False)
+        self.lv_wrap = tk.BooleanVar(value=False)
+        chk = ttk.Frame(form)
+        chk.grid(row=3, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        for var, txt in ((self.lv_showempty, "Show empty boxes"), (self.lv_moveempty, "Cursor can move onto empty boxes"),
+                         (self.lv_wrap, "Cursor wraps around")):
+            ttk.Checkbutton(chk, text=txt, variable=var, command=self._on_layout_change).pack(side="left", padx=(6, 12))
+        btns = ttk.Frame(form)
+        btns.grid(row=4, column=0, columnspan=8, sticky="we", pady=(8, 2))
+        for txt, cmd, sty in (("Auto-Fit…", self.autofit_dialog, "TButton"), ("+ Row", self.add_row, "TButton"),
+                              ("+ Column", self.add_col, "TButton"),
+                              ("Rows to Fit Roster", self.fit_rows, "TButton"),
+                              ("Reload", self.reload_layout, "TButton"),
+                              ("Save to system.def", self.save_layout, "Accent.TButton")):
+            ttk.Button(btns, text=txt, command=cmd, style=sty).pack(side="left", padx=(0, 5))
+        self.style_label = ttk.Label(btns, text="", style="Muted.TLabel")
+        self.style_label.pack(side="right")
+
+    def _bind_keys(self):
+        def guarded(fn):
+            def h(e):
+                w = self.focus_get()
+                if isinstance(w, (ttk.Entry, tk.Entry, ttk.Spinbox, ttk.Combobox, tk.Text)):
+                    return None
+                fn()
+                return "break"
+            return h
+        self.bind_all("<Control-s>", lambda e: self.save_all())
+        self.bind_all("<Control-z>", guarded(self.undo))
+        self.bind_all("<Control-y>", guarded(self.redo))
+        self.bind_all("<Control-o>", lambda e: self.install_archives())
+
+    # ------------------------------------------------------------- helpers
+    def log(self, msg, level="info"):
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{stamp}] {msg}\n", (level,) if level != "info" else ())
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+        self.status_var.set(msg)
+
+    def busy(self, on):
+        try:
+            self.configure(cursor="watch" if on else "")
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def safe_open(self, p):
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True) if not Path(p).exists() and not Path(p).suffix else None
+            open_path(p)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Open", f"Couldn't open {p}\n{e}", parent=self)
+
+    def require_game(self):
+        if self.game:
+            return True
+        messagebox.showinfo("No game folder", "First choose your Ikemen GO or MUGEN folder "
+                                              "(the one with chars/, stages/ and data/ inside).", parent=self)
+        self.choose_game()
+        return self.game is not None
+
+    def blank_words(self):
+        return BLANK_WORDS | {self.settings.get("blank_keyword", "blank").strip().lower()}
+
+    def blank_token(self):
+        return self.settings.get("blank_keyword", "blank").strip() or "blank"
+
+    def token_in_folder(self, token, folder):
+        prefix = self.game.rel(folder).lower().rstrip("/") + "/"
+        return stage_token_key(token).startswith(prefix)
+
+    def entry_char(self, e):
+        if not isinstance(e, Entry) or e.kind(self.blank_words()) != "char":
+            return None
+        return self.char_by_key.get(char_token_key(e.token))
+
+    def entry_name(self, e):
+        k = e.kind(self.blank_words())
+        if k == "blank":
+            return "(empty)"
+        if k == "random":
+            return "Random select"
+        ci = self.entry_char(e)
+        return ci.name if ci else e.token
+
+    def update_title(self):
+        dirty = []
+        if self.select_dirty:
+            dirty.append("select.def")
+        if self.layout_dirty:
+            dirty.append("system.def grid")
+        self.title(("* " if dirty else "") + APP_NAME)
+        self.dirty_var.set(("Unsaved: " + ", ".join(dirty) + "  —  press Save Changes (Ctrl+S)") if dirty else "")
+        self.save_btn.configure(state="normal" if dirty else "disabled")
+
+    def _welcome(self):
+        self.log("Welcome! Click “Open Game Folder…” and choose your Ikemen GO / MUGEN folder to get started.")
+
+    # ------------------------------------------------------------- game
+    def choose_game(self):
+        p = filedialog.askdirectory(parent=self, title="Choose your Ikemen GO / MUGEN folder",
+                                    initialdir=str(self.game.root) if self.game else None)
+        if not p:
+            return
+        root = Path(p)
+        if not (root / "chars").is_dir() and not (root / "data").is_dir():
+            if not messagebox.askyesno("Hmm…", "This folder has no chars/ or data/ folder, so it doesn't look like an "
+                                               "Ikemen GO or MUGEN folder.\n\nUse it anyway?", parent=self):
+                return
+        self.open_game(root)
+
+    def open_game(self, path, ask=True):
+        if ask and not self.confirm_discard():
+            return
+        try:
+            self.game = Game(path, self.settings)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Open", f"Couldn't open {path}\n{e}", parent=self)
+            return
+        self.settings["last_game"] = str(self.game.root)
+        self.settings.save()
+        self.load_game_files(ask=False)
+
+    def load_game_files(self, ask=True):
+        if ask and not self.confirm_discard():
+            return
+        g = self.game
+        try:
+            self.select = SelectDef(g.select_def)
+        except Exception as e:  # noqa: BLE001
+            self.select = None
+            self.log(f"Couldn't read select.def: {e}", "err")
+        self.sysdef = SystemDef(g.system_def)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.select_dirty = False
+        self.portraits.clear()
+        self._photo_cache.clear()
+        self.detect_slot_style()
+        self.rescan()
+        self.load_layout()
+        self.update_header()
+        self.rebuild_roster()
+        self.update_title()
+        self.schedule_preview()
+        self.log(f"Opened {g.root}  ({g.engine_label}) — {len(self.chars)} characters, {len(self.stages)} stages", "ok")
+        if not g.select_def.is_file():
+            self.log(f"select.def not found at {g.select_def}; it will be created when you save.", "warn")
+        if not self.sysdef.exists:
+            self.log(f"system.def not found at {g.system_def}; grid editing is off. Use Paths… to point to it.", "warn")
+
+    def update_header(self):
+        g = self.game
+        if not g:
+            return
+        self.game_var.set(f"{g.engine_label}   •   {g.root}   •   roster: {g.rel(g.select_def)}   •   "
+                          f"screenpack: {g.rel(g.system_def)}")
+
+    def detect_slot_style(self):
+        pref = self.settings.get("slot_syntax", "auto")
+        style = None
+        if pref in ("classic", "new"):
+            style = pref
+        if style is None and self.select:
+            style = self.select.detected_style()
+        if style is None and self.game:
+            for p in {self.game.system_def, self.game.root / "data" / "system.def"}:
+                if p.is_file() and "cell.slot.next" in read_text_best(p).lower():
+                    style = "new"
+                    break
+        self.slot_style = style or "classic"
+        if self.game and not self.game.is_ikemen:
+            self.style_label.configure(text="Shared slots: Ikemen GO only")
+        else:
+            self.style_label.configure(text="Shared-slot syntax: " + (
+                "slot = { … }  (classic)" if self.slot_style == "classic" else "slot { … }  (new)"))
+
+    def rescan(self):
+        if not self.game:
+            return
+        self.busy(True)
+        try:
+            self.chars = scan_chars(self.game)
+            self.stages = scan_stages(self.game)
+        finally:
+            self.busy(False)
+        self.char_by_key = {}
+        for ci in self.chars:
+            for d in ci.defs:
+                self.char_by_key[ci.def_key(d)] = ci
+        self.stage_by_key = {s.key: s for s in self.stages}
+        self.fill_char_tree()
+        self.fill_stage_tree()
+
+    def refresh_all(self):
+        self.rescan()
+        self.rebuild_roster()
+        self.schedule_preview()
+
+    def confirm_discard(self):
+        if not (self.select_dirty or self.layout_dirty):
+            return True
+        r = messagebox.askyesnocancel("Unsaved changes", "You have unsaved changes. Save them first?", parent=self)
+        if r is None:
+            return False
+        if r:
+            return self.save_all()
+        return True
+
+    def on_close(self):
+        if not self.confirm_discard():
+            return
+        self.settings.update(show_portraits=self.v_show_p.get(), fit_portraits=self.v_fit_p.get(),
+                             show_names=self.v_names.get(), show_guides=self.v_guides.get())
+        self.settings.save()
+        self.destroy()
+
+    def save_all(self):
+        ok = True
+        if self.select_dirty:
+            ok = self.save_select() and ok
+        if self.layout_dirty:
+            ok = self.save_layout(confirm=False) and ok
+        return ok
+
+    def save_select(self):
+        if not self.select or not self.game:
+            return False
+        missing = [e.token for e, _ in self.select.all_char_entries() if
+                   e.kind(self.blank_words()) == "char" and self.entry_char(e) is None]
+        try:
+            self.select.save(self.game.root, self.settings.get("max_backups", 30))
+        except OSError as e:
+            messagebox.showerror("Save", f"Couldn't save select.def:\n{e}", parent=self)
+            return False
+        self.select_dirty = False
+        self.update_title()
+        self.log(f"Saved {self.game.rel(self.select.path)} (previous version backed up)", "ok")
+        if missing:
+            self.log(f"Note: {len(missing)} roster entr{'y points' if len(missing) == 1 else 'ies point'} to characters "
+                     f"that aren't installed: {', '.join(missing[:6])}{'…' if len(missing) > 6 else ''}", "warn")
+        return True
+
+    def revert_select(self):
+        if not self.game:
+            return
+        if self.select_dirty and not messagebox.askyesno("Reload", "Throw away your unsaved roster changes and "
+                                                                   "reload select.def from disk?", parent=self):
+            return
+        self.select = SelectDef(self.game.select_def)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.select_dirty = False
+        self.detect_slot_style()
+        self.commit_roster(dirty=False)
+        self.log("Reloaded select.def from disk")
+
+    def open_settings(self):
+        s = self.settings
+        r = FormDialog(self, "Settings", [
+            {"key": "blank_keyword", "label": "Word for an empty slot", "kind": "combo",
+             "options": ["blank", "empty", "emptyslot"], "value": s.get("blank_keyword", "blank"),
+             "help": "Written into select.def for empty boxes. Any name that isn't a character folder simply "
+                     "leaves the box empty."},
+            {"key": "slot_syntax", "label": "Shared-slot syntax (Ikemen GO)", "kind": "choice",
+             "options": [("auto", "Detect from my files"), ("classic", "slot = { … }  (older Ikemen GO releases)"),
+                         ("new", "slot { … }  (newer Ikemen GO builds)")], "value": s.get("slot_syntax", "auto"),
+             "help": "Newer Ikemen GO builds only read 'slot { … }' and switch characters with the screenpack's "
+                     "cell.slot.next / previous buttons. Older releases read 'slot = { … }' with next= / previous=."},
+            {"key": "classic_prev", "label": "previous= key (classic)", "value": s.get("classic_prev", "d")},
+            {"key": "classic_next", "label": "next= key (classic)", "value": s.get("classic_next", "w")},
+            {"key": "add_position", "label": "“Add to Select Screen” puts characters", "kind": "choice",
+             "options": [("end", "At the end"), ("first_blank", "Into empty slots first")],
+             "value": s.get("add_position", "end")},
+            {"key": "keep_blank_on_remove", "label": "When removing a character, leave an empty slot so others don't move",
+             "kind": "check", "value": s.get("keep_blank_on_remove", False)},
+            {"key": "delete_mode", "label": "Deleting files", "kind": "choice",
+             "options": [("trash", "Send to the Recycle Bin (recommended)"), ("permanent", "Delete permanently")],
+             "value": s.get("delete_mode", "trash")},
+            {"key": "max_backups", "label": "Backups to keep per file", "value": s.get("max_backups", 30)},
+        ]).result
+        if not r:
+            return
+        r["max_backups"] = max(1, int(_num(r["max_backups"], 30)))
+        s.update(r)
+        s.save()
+        self.detect_slot_style()
+        if self.select and r["slot_syntax"] in ("classic", "new"):
+            others = [g for g in self.select.chars + self.select.stages
+                      if isinstance(g, Group) and g.style != r["slot_syntax"]]
+            if others and messagebox.askyesno(
+                    "Convert shared slots?", f"{len(others)} shared slot(s) in select.def use the other syntax. "
+                    "Ikemen GO reads only one of them, so mixing them breaks those slots.\n\n"
+                    "Convert them now?", parent=self):
+                self.push_undo()
+                for g in others:
+                    g.set_style(r["slot_syntax"])
+                    for e in g.entries():
+                        if g in self.select.chars:
+                            self._prep_member(e, r["slot_syntax"])
+                        else:
+                            e.indent = "    "
+                            e.touch()
+                self.commit_roster()
+                self.log(f"Converted {len(others)} shared slot(s) — save to keep it")
+        self.rebuild_roster()
+        self.schedule_preview()
+        self.log("Settings saved")
+
+    def open_paths(self):
+        if not self.require_game():
+            return
+        g = self.game
+        r = FormDialog(self, "Game paths", [
+            {"key": "engine", "label": "Engine", "kind": "choice",
+             "options": [("ikemen", "Ikemen GO"), ("mugen", "MUGEN")], "value": g.engine},
+            {"key": "system", "label": "Screenpack system.def", "value": str(g.system_def), "browse": "file"},
+            {"key": "select", "label": "select.def (roster)", "value": str(g.select_def), "browse": "file"},
+            {"key": "reset", "label": "Forget these and auto-detect again", "kind": "check", "value": False},
+        ], note="These are found automatically from your config and screenpack. Change them only if your "
+                "screenpack keeps its own select.def somewhere else.").result
+        if not r or not self.confirm_discard():
+            return
+        ov = self.settings.game_overrides(g.root)
+        ov.clear()
+        if not r["reset"]:
+            ov.update(engine=r["engine"], system=r["system"], select=r["select"])
+        self.settings.save()
+        self.open_game(g.root, ask=False)
+
+    # ------------------------------------------------------------- characters tab
+    def char_usage(self):
+        out = {}
+        if not self.select:
+            return out
+        for i, s in enumerate(self.select.slots()):
+            ents = s.entries() if isinstance(s, Group) else [s]
+            for e in ents:
+                ci = self.entry_char(e)
+                if ci:
+                    out.setdefault(id(ci), []).append(f"#{i + 1}" + (" (shared)" if isinstance(s, Group) else ""))
+        return out
+
+    def fill_char_tree(self):
+        t = self.char_tree
+        sel = set(t.selection())
+        t.delete(*t.get_children())
+        usage = self.char_usage()
+        flt = self.char_filter.get().strip().lower()
+        shown = 0
+        for idx, ci in enumerate(self.chars):
+            if flt and flt not in f"{ci.name} {ci.folder} {ci.info.get('author', '')}".lower():
+                continue
+            slots = usage.get(id(ci), [])
+            t.insert("", "end", iid=f"c{idx}", values=(ci.name, ci.folder, ci.info.get("author", ""),
+                                                       ", ".join(slots) if slots else "—"),
+                     tags=() if slots else ("unused",))
+            shown += 1
+        for i in sel:
+            if t.exists(i):
+                t.selection_add(i)
+        on = sum(1 for c in self.chars if usage.get(id(c)))
+        self.char_count.configure(text=f"{len(self.chars)} characters installed   •   {on} on the select screen   •   "
+                                       f"{len(self.chars) - on} not used" + (f"   •   showing {shown}" if flt else ""))
+
+    def selected_chars(self):
+        return [self.chars[int(i[1:])] for i in self.char_tree.selection() if i.startswith("c")]
+
+    def on_char_select(self):
+        cis = self.selected_chars()
+        if len(cis) != 1:
+            return
+        self.show_char_details(cis[0])
+
+    def show_char_details(self, ci):
+        self._detail_ci = ci
+        sff = ci.sprite_path()
+        if sff:
+            for gn in ((9000, 1), (9000, 0)):
+                self.portraits.request((str(sff),) + gn, str(sff), str(ci.act_path() or ""), *gn)
+        self._refresh_detail_portrait()
+        usage = self.char_usage().get(id(ci), [])
+        t = self.detail_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.insert("end", ci.name + "\n", "h")
+        rows = [("Folder", f"chars/{ci.folder}"), ("select.def name", ci.token), ("Def files", ", ".join(ci.defs)),
+                ("Author", ci.info.get("author") or "—"), ("Version", ci.info.get("versiondate") or "—"),
+                ("Made for", ci.info.get("mugenversion") or "—"), ("Localcoord", ci.info.get("localcoord") or "320,240"),
+                ("Sprites", ci.info.get("sprite") or "—"),
+                ("On select screen", ", ".join(usage) if usage else "no")]
+        for k, v in rows:
+            t.insert("end", f"\n{k}\n", "k")
+            t.insert("end", v + "\n")
+        t.configure(state="disabled")
+
+    def _refresh_detail_portrait(self):
+        ci = self._detail_ci
+        cv = self.detail_canvas
+        cv.delete("all")
+        if not ci:
+            return
+        sff = ci.sprite_path()
+        res = None
+        waiting = False
+        if sff:
+            for gn in ((9000, 1), (9000, 0)):
+                r = self.portraits.get((str(sff),) + gn)
+                if r is None:
+                    waiting = True
+                    break
+                if r:
+                    res = r
+                    break
+        if res:
+            w, h, rgba, _, _ = res
+            box = 236
+            k = min(box / w, box / h)
+            if k > 1:
+                k = max(1, math.floor(k))
+            tw, th = max(1, int(w * k)), max(1, int(h * k))
+            try:
+                self._detail_photo = tk.PhotoImage(
+                    data=base64.b64encode(png_encode_rgba(tw, th, scale_rgba(w, h, rgba, tw, th))).decode("ascii"),
+                    format="png")
+                cv.create_image(125, 125, image=self._detail_photo)
+                return
+            except tk.TclError:
+                pass
+        cv.create_text(125, 125, text="loading…" if waiting else "No portrait found\n(sprite 9000,0 / 9000,1)",
+                       fill=C["muted"], justify="center", font=(UI_FONT, 10))
+
+    def _char_menu(self, e):
+        iid = self.char_tree.identify_row(e.y)
+        if iid and iid not in self.char_tree.selection():
+            self.char_tree.selection_set(iid)
+        m = dark_menu(self)
+        m.add_command(label="Add to Select Screen", command=self.chars_add_to_roster)
+        m.add_command(label="Remove from Select Screen", command=self.chars_remove_from_roster)
+        m.add_separator()
+        m.add_command(label="Open Folder", command=self.chars_open_folder)
+        m.add_command(label="Open Def in Notepad",
+                      command=lambda: [open_in_editor(c.def_path) for c in self.selected_chars()[:3]])
+        m.add_separator()
+        m.add_command(label="Delete Character…", command=self.chars_delete)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def chars_open_folder(self):
+        for ci in self.selected_chars()[:5]:
+            self.safe_open(ci.path)
+
+    def place_new_entry(self, e, placement, after=None):
+        if placement == "after" and after is not None:
+            self.select.insert_after(after, e)
+            return e
+        if placement == "first_blank":
+            b = self.select.first_blank(self.blank_words())
+            if b is not None:
+                e.indent = b.indent
+                self.select.replace(b, e)
+                return e
+        self.select.append(e)
+        return e
+
+    def chars_add_to_roster(self):
+        if not self.require_game() or not self.select:
+            return
+        cis = self.selected_chars()
+        if not cis:
+            messagebox.showinfo("Add", "Select one or more characters in the list first.", parent=self)
+            return
+        usage = self.char_usage()
+        todo = [c for c in cis if not usage.get(id(c))]
+        if not todo:
+            if not messagebox.askyesno("Already there", "The selected characters are already on the select screen. "
+                                                        "Add them again?", parent=self):
+                return
+            todo = cis
+        self.push_undo()
+        for ci in todo:
+            self.place_new_entry(Entry(token=ci.token), self.settings.get("add_position", "end"))
+        self.commit_roster()
+        self.log(f"Added {len(todo)} character(s) to the select screen (not saved yet)")
+
+    def remove_entries(self, refs, stages=False, blank=None):
+        by_group = {}
+        for e, g in refs:
+            if g is None:
+                self.select.remove_member(e, None, stages, blank)
+            else:
+                by_group.setdefault(id(g), (g, []))[1].append(e)
+        for g, ents in by_group.values():
+            for e in ents[:-1]:
+                if e in g.members:
+                    g.members.remove(e)
+            self.select.remove_member(ents[-1], g, stages, blank)
+
+    def chars_remove_from_roster(self):
+        if not self.select:
+            return
+        cis = self.selected_chars()
+        ids = {id(c) for c in cis}
+        refs = [(e, g) for e, g in self.select.all_char_entries() if id(self.entry_char(e)) in ids]
+        if not refs:
+            messagebox.showinfo("Remove", "None of the selected characters are on the select screen.", parent=self)
+            return
+        self.push_undo()
+        self.remove_entries(refs, blank=self.blank_token() if self.settings.get("keep_blank_on_remove") else None)
+        self.commit_roster()
+        self.log(f"Removed {len(refs)} roster entr{'y' if len(refs) == 1 else 'ies'} (not saved yet)")
+
+    def chars_delete(self):
+        if not self.game:
+            return
+        cis = self.selected_chars()
+        if not cis:
+            messagebox.showinfo("Delete", "Select the character(s) to delete first.", parent=self)
+            return
+        ids = {id(c) for c in cis}
+        refs = [(e, g) for e, g in self.select.all_char_entries() if id(self.entry_char(e)) in ids] if self.select else []
+        folders = [c.path for c in cis]
+        stage_refs = []
+        if self.select:
+            for e, g in self.select.all_stage_entries():
+                if any(self.token_in_folder(e.token, f) for f in folders):
+                    stage_refs.append((e, g))
+        names = "\n".join(f"  • {c.name}  (chars/{c.folder})" for c in cis[:12]) + ("\n  • …" if len(cis) > 12 else "")
+        note = (f"Delete {len(cis)} character(s)?\n\n{names}\n\nThis also removes {len(refs)} select.def entr"
+                f"{'y' if len(refs) == 1 else 'ies'}" + (f" and {len(stage_refs)} stage-select entr"
+                                                          f"{'y' if len(stage_refs) == 1 else 'ies'}" if stage_refs else "")
+                + ", then saves select.def (a backup is made first).")
+        r = FormDialog(self, "Delete character", [
+            {"key": "blank", "label": "Leave an empty slot where it was (other characters don't move)", "kind": "check",
+             "value": self.settings.get("keep_blank_on_remove", False)},
+            {"key": "mode", "label": "How", "kind": "choice",
+             "options": [("trash", "Send to the Recycle Bin (can be restored)"), ("permanent", "Delete permanently")],
+             "value": self.settings.get("delete_mode", "trash")}],
+            note=note, ok_text="Delete", danger=True).result
+        if not r:
+            return
+        if self.select:
+            self.push_undo()
+            self.remove_entries(refs, blank=self.blank_token() if r["blank"] else None)
+            self.remove_entries(stage_refs, stages=True)
+            for e, _ in self.select.all_char_entries():
+                if e.stage and any(self.token_in_folder(e.stage, f) for f in folders):
+                    e.stage = ""
+                    e.touch()
+            self.save_select()
+        self.busy(True)
+        try:
+            for c in cis:
+                try:
+                    how = delete_path(c.path, r["mode"], self.game.root)
+                    self.log(f"Deleted chars/{c.folder} — {how}", "ok")
+                except Exception as ex:  # noqa: BLE001
+                    self.log(f"Couldn't delete chars/{c.folder}: {ex}", "err")
+        finally:
+            self.busy(False)
+        self._detail_ci = None
+        self.refresh_all()
+
+    # ------------------------------------------------------------- stages tab
+    def stage_usage(self):
+        sel, home = {}, {}
+        if not self.select:
+            return sel, home
+        for i, s in enumerate(self.select.slots(stages=True)):
+            ents = s.entries() if isinstance(s, Group) else [s]
+            for e in ents:
+                sel.setdefault(stage_token_key(e.token), []).append(f"#{i + 1}")
+        for e, _ in self.select.all_char_entries():
+            if e.stage and e.stage.lower() != "random":
+                k = stage_token_key(e.stage)
+                home[k] = home.get(k, 0) + 1
+        return sel, home
+
+    def fill_stage_tree(self):
+        t = self.stage_tree
+        sel = set(t.selection())
+        t.delete(*t.get_children())
+        su, home = self.stage_usage()
+        flt = self.stage_filter.get().strip().lower()
+        for idx, s in enumerate(self.stages):
+            if flt and flt not in f"{s.name} {s.relpath} {s.author}".lower():
+                continue
+            used = su.get(s.key, [])
+            t.insert("", "end", iid=f"s{idx}", values=(
+                s.name, s.relpath, s.author, ", ".join(used) if used else "—",
+                f"{home[s.key]} character(s)" if home.get(s.key) else "—"), tags=() if used else ("unused",))
+        for i in sel:
+            if t.exists(i):
+                t.selection_add(i)
+        on = sum(1 for s in self.stages if su.get(s.key))
+        self.stage_count.configure(text=f"{len(self.stages)} stages in stages/   •   {on} in the stage select list")
+
+    def selected_stages(self):
+        return [self.stages[int(i[1:])] for i in self.stage_tree.selection() if i.startswith("s")]
+
+    def on_stage_select(self):
+        ss = self.selected_stages()
+        if len(ss) != 1:
+            return
+        s = ss[0]
+        su, home = self.stage_usage()
+        t = self.stage_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.insert("end", s.name + "\n", "h")
+        for k, v in (("Def file", s.relpath), ("Author", s.author or "—"),
+                     ("In stage select", ", ".join(su.get(s.key, [])) or "no"),
+                     ("Home stage of", f"{home.get(s.key, 0)} character(s)")):
+            t.insert("end", f"\n{k}\n", "k")
+            t.insert("end", v + "\n")
+        t.insert("end", "\nFiles it uses\n", "k")
+        for _, key, v in stage_refs(read_text_best(s.path)):
+            norm = v.replace("\\", "/")
+            ok = (s.path.parent / norm).is_file() or (self.game.root / norm).is_file()
+            t.insert("end", "✔ " if ok else "✖ ", "good" if ok else "bad")
+            t.insert("end", f"{key} = {v}\n")
+        t.configure(state="disabled")
+
+    def stages_add(self):
+        if not self.select:
+            return
+        ss = self.selected_stages()
+        su, _ = self.stage_usage()
+        todo = [s for s in ss if s.key not in su]
+        if not todo:
+            messagebox.showinfo("Stage select", "Select stages that aren't in the stage select list yet.", parent=self)
+            return
+        self.push_undo()
+        for s in todo:
+            self.select.append(Entry(token=s.relpath, stage_section=True), stages=True)
+        self.commit_roster()
+        self.log(f"Added {len(todo)} stage(s) to the stage select list (not saved yet)")
+
+    def stages_remove(self):
+        if not self.select:
+            return
+        keys = {s.key for s in self.selected_stages()}
+        refs = [(e, g) for e, g in self.select.all_stage_entries() if stage_token_key(e.token) in keys]
+        if not refs:
+            return
+        self.push_undo()
+        self.remove_entries(refs, stages=True)
+        self.commit_roster()
+        self.log(f"Removed {len(refs)} stage(s) from the stage select list (not saved yet)")
+
+    def stages_delete(self):
+        ss = self.selected_stages()
+        if not ss or not self.game:
+            return
+        targets = []
+        for s in ss:
+            for p in stage_delete_targets(self.game, s, self.stages):
+                if p not in targets:
+                    targets.append(p)
+        keys = {s.key for s in ss}
+        refs = [(e, g) for e, g in self.select.all_stage_entries() if stage_token_key(e.token) in keys] if self.select else []
+        homes = [e for e, _ in self.select.all_char_entries() if e.stage and stage_token_key(e.stage) in keys] \
+            if self.select else []
+        lst = "\n".join(f"  • {self.game.rel(p)}{'/' if p.is_dir() else ''}" for p in targets[:14])
+        r = FormDialog(self, "Delete stage", [
+            {"key": "mode", "label": "How", "kind": "choice",
+             "options": [("trash", "Send to the Recycle Bin (can be restored)"), ("permanent", "Delete permanently")],
+             "value": self.settings.get("delete_mode", "trash")}],
+            note=f"These will be deleted:\n{lst}\n\nAlso removes {len(refs)} stage-select entr"
+                 f"{'y' if len(refs) == 1 else 'ies'} and clears it as home stage for {len(homes)} character(s). "
+                 f"Files shared with other stages are kept. select.def is saved (backup first).",
+            ok_text="Delete", danger=True).result
+        if not r:
+            return
+        if self.select:
+            self.push_undo()
+            self.remove_entries(refs, stages=True)
+            for e in homes:
+                e.stage = ""
+                e.touch()
+            self.save_select()
+        for p in targets:
+            try:
+                self.log(f"Deleted {self.game.rel(p)} — {delete_path(p, r['mode'], self.game.root)}", "ok")
+            except Exception as ex:  # noqa: BLE001
+                self.log(f"Couldn't delete {p}: {ex}", "err")
+        self.refresh_all()
+
+    def stages_fix(self):
+        ss = self.selected_stages() or []
+        if not ss:
+            messagebox.showinfo("Fix paths", "Select the stage(s) to check first.", parent=self)
+            return
+        total = 0
+        for s in ss:
+            root = s.path.parent
+            try:
+                n, missing = fix_stage_paths(self.game, s.path, root, backup=True,
+                                             keep=self.settings.get("max_backups", 30))
+            except OSError as e:
+                self.log(f"{s.relpath}: {e}", "err")
+                continue
+            total += n
+            self.log(f"{s.relpath}: fixed {n} path(s)" + (f"; still missing: {', '.join(missing)}" if missing else ""),
+                     "warn" if missing else "ok")
+        self.on_stage_select()
+
+    def stages_open_folder(self):
+        for s in self.selected_stages()[:5]:
+            self.safe_open(s.path.parent)
+
+    # ------------------------------------------------------------- install
+    def install_archives(self):
+        if not self.require_game():
+            return
+        files = filedialog.askopenfilenames(
+            parent=self, title="Choose character / stage archives",
+            filetypes=[("Archives", "*.zip *.7z *.rar *.tar *.gz *.tgz"), ("All files", "*.*")])
+        if files:
+            self._run_install([Path(f) for f in files])
+
+    def install_folder(self):
+        if not self.require_game():
+            return
+        d = filedialog.askdirectory(parent=self, title="Choose an extracted character / stage folder")
+        if d:
+            self._run_install([Path(d)])
+
+    def _run_install(self, paths):
+        if not self.require_game():
+            return
+        temps, sources = [], []
+        self.busy(True)
+        try:
+            for p in paths:
+                if p.is_dir():
+                    sources.append((p.name, p, p.name))
+                    continue
+                if not p.is_file():
+                    continue
+                tmp = Path(tempfile.mkdtemp(prefix="ikm_"))
+                temps.append(tmp)
+                try:
+                    self.log(f"Opening {p.name}…")
+                    self.update_idletasks()
+                    extract_archive(p, tmp, self.log)
+                    extract_nested(tmp, self.log)
+                    sources.append((p.name, tmp, archive_stem(p)))
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"{p.name}: {e}", "err")
+                    messagebox.showerror("Couldn't open archive", f"{p.name}\n\n{e}", parent=self)
+        finally:
+            self.busy(False)
+        try:
+            if sources:
+                res = InstallReviewDialog(self, sources).result
+                if res:
+                    self._do_install(res)
+        finally:
+            for t in temps:
+                shutil.rmtree(t, ignore_errors=True)
+
+    def _do_install(self, res):
+        g = self.game
+        self.busy(True)
+        try:
+            done = install_items(g, res["items"], res["conflict"], self.log,
+                                 trash=lambda p: delete_path(p, "trash", g.root))
+        except Exception as e:  # noqa: BLE001
+            self.busy(False)
+            self.log(f"Install failed: {e}", "err")
+            messagebox.showerror("Install failed", str(e), parent=self)
+            return
+        self.busy(False)
+        self.rescan()
+        added_c = added_s = 0
+        if self.select and done:
+            self.push_undo()
+            home = {}
+            for it in done:
+                if it.kind == "stage" and it.parent is not None and it.registered:
+                    home.setdefault(id(it.parent), it.registered[0])
+            by_src = {}
+            for it in done:
+                by_src.setdefault(it.source_label, []).append(it)
+            for its in by_src.values():
+                cs = [i for i in its if i.kind == "char"]
+                ss = [i for i in its if i.kind == "stage" and i.parent is None and i.registered]
+                if len(cs) == 1 and len(ss) == 1:
+                    home.setdefault(id(cs[0]), ss[0].registered[0])
+            if res["add_stages"]:
+                have = {stage_token_key(e.token) for e, _ in self.select.all_stage_entries()}
+                for it in done:
+                    if it.kind == "stage":
+                        for r in it.registered:
+                            if r.lower() not in have:
+                                self.select.append(Entry(token=r, stage_section=True), stages=True)
+                                have.add(r.lower())
+                                added_s += 1
+            if res["placement"] != "none":
+                for it in done:
+                    if it.kind == "char" and it.registered:
+                        st = home.get(id(it), "") if res["home_stage"] else ""
+                        self.place_new_entry(Entry(token=it.registered[0], stage=st), res["placement"])
+                        added_c += 1
+            if added_c or added_s:
+                self.save_select()
+        self.commit_roster(dirty=self.select_dirty)
+        nc = sum(1 for i in done if i.kind == "char")
+        ns = len(done) - nc
+        self.log(f"Install finished: {nc} character(s), {ns} stage(s). Added {added_c} to the select screen and "
+                 f"{added_s} to the stage list.", "ok")
+        if done:
+            self.nb.select(self.tab_select if added_c else (self.tab_chars if nc else self.tab_stages))
+            messagebox.showinfo("Installed", f"Installed {nc} character(s) and {ns} stage(s).\n\n"
+                                             f"{added_c} added to the select screen, {added_s} to the stage select list."
+                                             "\n\nCheck the Select Screen tab to see where they landed.", parent=self)
+
+    # ------------------------------------------------------------- roster model ops
+    def push_undo(self):
+        if not self.select:
+            return
+        self.undo_stack.append((copy.deepcopy(self.select.chars), copy.deepcopy(self.select.stages)))
+        del self.undo_stack[:-80]
+        self.redo_stack.clear()
+
+    def undo(self):
+        if not self.select or not self.undo_stack:
+            self.status_var.set("Nothing to undo")
+            return
+        self.redo_stack.append((self.select.chars, self.select.stages))
+        self.select.chars, self.select.stages = self.undo_stack.pop()
+        self.commit_roster()
+        self.status_var.set("Undone")
+
+    def redo(self):
+        if not self.select or not self.redo_stack:
+            self.status_var.set("Nothing to redo")
+            return
+        self.undo_stack.append((self.select.chars, self.select.stages))
+        self.select.chars, self.select.stages = self.redo_stack.pop()
+        self.commit_roster()
+        self.status_var.set("Redone")
+
+    def commit_roster(self, dirty=True, select_objs=None):
+        if dirty:
+            self.select_dirty = True
+        self.update_title()
+        self.rebuild_roster(select_objs=select_objs)
+        self.fill_char_tree()
+        self.fill_stage_tree()
+        self.schedule_preview()
+
+    def rebuild_roster(self, select_objs=None):
+        t = self.roster_tree
+        if select_objs is None:
+            select_objs = [self._tree_objs[i][0] for i in t.selection() if i in self._tree_objs]
+        want = {id(o) for o in select_objs}
+        y = t.yview()[0]
+        t.delete(*t.get_children())
+        self._tree_objs = {}
+        self._slot_iids = []
+        if not self.select:
+            self.roster_info.configure(text="")
+            return
+        cells = compute_cells(self.current_layout())
+        bw = self.blank_words()
+        reselect = []
+        for i, slot in enumerate(self.select.slots()):
+            cell = f"R{cells[i][0] + 1} C{cells[i][1] + 1}" if i < len(cells) else "off-grid"
+            over = ("overflow",) if i >= len(cells) else ()
+            iid = f"r{i}"
+            if isinstance(slot, Group):
+                ents = slot.entries()
+                t.insert("", "end", iid=iid, text=str(i + 1), open=True, tags=("group",) + over, values=(
+                    cell, f"Shared ×{len(ents)}", " / ".join(self.entry_name(e) for e in ents), "", ""))
+                self._tree_objs[iid] = (slot, None)
+                for k, e in enumerate(ents):
+                    ciid = f"r{i}m{k}"
+                    miss = ("missing",) if e.kind(bw) == "char" and not self.entry_char(e) else ()
+                    t.insert(iid, "end", iid=ciid, text="", tags=miss, values=(
+                        "", "↳ in slot", self._entry_label(e), e.stage, e.params_text()))
+                    self._tree_objs[ciid] = (e, slot)
+                    if id(e) in want:
+                        reselect.append(ciid)
+            else:
+                kind = slot.kind(bw)
+                tag = {"blank": ("blank",), "random": ("random",)}.get(kind, ())
+                if kind == "char" and not self.entry_char(slot):
+                    tag = ("missing",)
+                t.insert("", "end", iid=iid, text=str(i + 1), tags=tag + over, values=(
+                    cell, {"char": "Character", "blank": "Empty", "random": "Random"}.get(kind, kind),
+                    self._entry_label(slot), slot.stage, slot.params_text()))
+                self._tree_objs[iid] = (slot, None)
+            self._slot_iids.append(iid)
+            if id(slot) in want:
+                reselect.append(iid)
+        if reselect:
+            t.selection_set(reselect)
+            t.see(reselect[0])
+        else:
+            t.yview_moveto(y)
+        n = len(self._slot_iids)
+        nchars = sum(1 for e, _ in self.select.all_char_entries() if e.kind(bw) == "char")
+        self.roster_info.configure(text=f"{n} slots  •  {nchars} characters  •  "
+                                        f"{len(self.select.slots(stages=True))} stages")
+
+    def _entry_label(self, e):
+        k = e.kind(self.blank_words())
+        if k == "blank":
+            return f"(empty slot)   {e.token}"
+        if k == "random":
+            return "Random select"
+        ci = self.entry_char(e)
+        return f"{ci.name}   [{e.token}]" if ci else f"{e.token}   — not installed!"
+
+    def roster_selected(self):
+        return [self._tree_objs[i] for i in self.roster_tree.selection() if i in self._tree_objs]
+
+    def selected_top_slots(self):
+        if not self.select:
+            return []
+        out = []
+        for o, g in self.roster_selected():
+            top = g if g is not None else o
+            if top not in out:
+                out.append(top)
+        slots = self.select.slots()
+        return sorted([o for o in out if o in slots], key=slots.index)
+
+    def roster_move(self, delta):
+        if not self.select:
+            return
+        sel = self.roster_selected()
+        if not sel:
+            return
+        if len(sel) == 1 and sel[0][1] is not None:
+            e, g = sel[0]
+            ents = g.entries()
+            i = ents.index(e)
+            j = i + delta
+            if 0 <= j < len(ents):
+                self.push_undo()
+                a, b = g.members.index(ents[i]), g.members.index(ents[j])
+                g.members[a], g.members[b] = g.members[b], g.members[a]
+                self.commit_roster(select_objs=[e])
+            return
+        objs = self.selected_top_slots()
+        if not objs:
+            return
+        self.push_undo()
+        order = objs if delta < 0 else list(reversed(objs))
+        for o in order:
+            slots = self.select.slots()
+            i = slots.index(o)
+            j = i + delta
+            if 0 <= j < len(slots) and slots[j] not in objs:
+                self.select.swap(o, slots[j])
+        self.commit_roster(select_objs=objs)
+
+    def _prep_member(self, e, style):
+        e.indent = "    "
+        e.touch()
+        if style == "classic":
+            p, n = self.settings.get("classic_prev", "d"), self.settings.get("classic_next", "w")
+            if p and e.get_param("previous") is None:
+                e.set_param("previous", p)
+            if n and e.get_param("next") is None:
+                e.set_param("next", n)
+        else:
+            e.del_param("previous")
+            e.del_param("next")
+
+    def _new_group(self, entries, indent=""):
+        for e in entries:
+            if isinstance(e, Entry):
+                self._prep_member(e, self.slot_style)
+        return Group(members=list(entries), style=self.slot_style, indent=indent)
+
+    def _need_ikemen(self):
+        if self.game and not self.game.is_ikemen:
+            messagebox.showinfo("Ikemen GO only", "Putting several characters into one slot is an Ikemen GO "
+                                                  "feature. MUGEN can't read it.\n\nIf this folder really is Ikemen "
+                                                  "GO, change the engine under Paths…", parent=self)
+            return False
+        return True
+
+    def roster_add_dialog(self):
+        if not self.require_game() or not self.select:
+            return
+        r = AddCharDialog(self).result
+        if not r:
+            return
+        entries = [Entry(token=ci.token, stage=r["stage"]) for ci in r["chars"]]
+        tops = self.selected_top_slots()
+        self.push_undo()
+        if r["share"] == "into" and tops:
+            target = tops[-1]
+            if isinstance(target, Group):
+                for e in entries:
+                    self._prep_member(e, target.style)
+                    target.members.append(e)
+            elif isinstance(target, Entry) and target.kind(self.blank_words()) == "char":
+                self.select.replace(target, self._new_group([target] + entries, target.indent))
+            else:
+                for e in entries:
+                    e.indent = target.indent
+                self.select.replace(target, entries[0] if len(entries) == 1 else self._new_group(entries))
+            new_sel = entries
+        elif r["share"] == "one" and len(entries) > 1:
+            g = self._new_group(entries)
+            self.place_new_entry(g, r["placement"], tops[-1] if tops else None)
+            new_sel = [g]
+        else:
+            ref = tops[-1] if tops else None
+            for e in entries:
+                self.place_new_entry(e, r["placement"], ref)
+                ref = e
+            new_sel = entries
+        self.commit_roster(select_objs=new_sel)
+        self.log(f"Added {len(entries)} character(s) (not saved yet)")
+
+    def _add_simple(self, token):
+        if not self.require_game() or not self.select:
+            return
+        tops = self.selected_top_slots()
+        self.push_undo()
+        e = Entry(token=token)
+        if tops:
+            e.indent = tops[-1].indent
+            self.select.insert_after(tops[-1], e)
+        else:
+            self.select.append(e)
+        self.commit_roster(select_objs=[e])
+
+    def roster_add_blank(self):
+        self._add_simple(self.blank_token())
+
+    def roster_add_random(self):
+        self._add_simple("randomselect")
+
+    def roster_make_blank(self):
+        sel = self.roster_selected()
+        if not sel:
+            return
+        self.push_undo()
+        members = [(o, g) for o, g in sel if g is not None and o in g.members]
+        new = []
+        for o, g in sel:
+            if g is None and o in self.select.chars:
+                b = Entry(token=self.blank_token(), indent=o.indent)
+                self.select.replace(o, b)
+                new.append(b)
+        members = [(o, g) for o, g in members if g in self.select.chars]
+        if members:
+            self.remove_entries(members)
+        self.commit_roster(select_objs=new)
+
+    def roster_remove(self):
+        sel = self.roster_selected()
+        if not sel:
+            return
+        self.push_undo()
+        tops = [o for o, g in sel if g is None]
+        for o in tops:
+            if o in self.select.chars:
+                self.select.remove(o)
+        members = [(o, g) for o, g in sel if g is not None and g not in tops and g in self.select.chars]
+        if members:
+            self.remove_entries(members)
+        self.commit_roster(select_objs=[])
+
+    def roster_group(self):
+        if not self.select or not self._need_ikemen():
+            return
+        bw = self.blank_words()
+        objs = [o for o in self.selected_top_slots()
+                if isinstance(o, Group) or (isinstance(o, Entry) and o.kind(bw) == "char")]
+        if len(objs) < 2:
+            messagebox.showinfo("Share one slot", "Select two or more characters (or shared slots) in the roster, "
+                                                  "then click Share One Slot. They'll all live in the first "
+                                                  "one's cell and you switch between them on the select screen.",
+                                parent=self)
+            return
+        self.push_undo()
+        members = []
+        for o in objs:
+            members += o.members if isinstance(o, Group) else [o]
+        g = self._new_group(members, objs[0].indent)
+        self.select.replace(objs[0], g)
+        for o in objs[1:]:
+            self.select.remove(o)
+        self.commit_roster(select_objs=[g])
+        self.log(f"{len(g.entries())} characters now share one slot (not saved yet)")
+
+    def roster_ungroup(self):
+        if not self.select:
+            return
+        groups = [o for o in self.selected_top_slots() if isinstance(o, Group)]
+        if not groups:
+            messagebox.showinfo("Split slot", "Select a shared slot (purple row) first.", parent=self)
+            return
+        self.push_undo()
+        new = []
+        for g in groups:
+            ents = g.entries()
+            for e in ents:
+                e.indent = g.indent
+                e.del_param("next")
+                e.del_param("previous")
+                e.touch()
+            i = self.select.chars.index(g)
+            self.select.chars[i:i + 1] = ents
+            new += ents
+        self.commit_roster(select_objs=new)
+
+    def roster_edit(self):
+        sel = self.roster_selected()
+        if len(sel) != 1:
+            return
+        e, g = sel[0]
+        if isinstance(e, Group):
+            messagebox.showinfo("Edit", "Expand the shared slot and pick one of the characters in it to edit.",
+                                parent=self)
+            return
+        bw = self.blank_words()
+        kind = e.kind(bw)
+        tokens = sorted({ci.token_for(d) for ci in self.chars for d in ci.defs}, key=str.lower)
+        fields = []
+        if g is None:
+            fields.append({"key": "type", "label": "Slot type", "kind": "choice",
+                           "options": [("char", "Character"), ("blank", "Empty slot"), ("random", "Random select")],
+                           "value": kind})
+        fields += [
+            {"key": "token", "label": "Character", "kind": "combo", "options": tokens,
+             "value": e.token if kind == "char" else ""},
+            {"key": "stage", "label": "Home stage", "kind": "combo",
+             "options": ["", "random"] + [s.relpath for s in self.stages], "value": e.stage},
+            {"key": "params", "label": "Extra parameters", "value": e.params_text(),
+             "help": "Comma separated, e.g.  order=2, music=sound/theme.mp3, includestage=0"
+                     + (", select=/s+a" if g is not None else "")},
+            {"key": "comment", "label": "Comment", "value": e.comment.lstrip(";").strip()},
+        ]
+        r = FormDialog(self, "Edit roster entry", fields).result
+        if not r:
+            return
+        self.push_undo()
+        t = r.get("type", "char")
+        if t == "blank":
+            e.token, e.stage, e.params = self.blank_token(), "", []
+        elif t == "random":
+            e.token, e.stage, e.params = "randomselect", "", []
+        else:
+            e.token = r["token"].strip() or e.token
+            e.stage = r["stage"].strip()
+            e.set_params_text(r["params"])
+        e.comment = ("; " + r["comment"].strip()) if r["comment"].strip() else ""
+        e.touch()
+        self.commit_roster(select_objs=[e])
+
+    def _roster_menu(self, ev):
+        iid = self.roster_tree.identify_row(ev.y)
+        if iid and iid not in self.roster_tree.selection():
+            self.roster_tree.selection_set(iid)
+        self._slot_menu(ev)
+
+    def _slot_menu(self, ev):
+        m = dark_menu(self)
+        m.add_command(label="Edit…", command=self.roster_edit)
+        m.add_command(label="Make Empty", command=self.roster_make_blank)
+        m.add_command(label="Remove", command=self.roster_remove)
+        m.add_separator()
+        m.add_command(label="Insert Empty Slot After", command=self.roster_add_blank)
+        m.add_command(label="Insert Random After", command=self.roster_add_random)
+        m.add_command(label="Add Character…", command=self.roster_add_dialog)
+        m.add_separator()
+        m.add_command(label="Share One Slot", command=self.roster_group)
+        m.add_command(label="Split Slot", command=self.roster_ungroup)
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    # tree drag & drop
+    def _rt_press(self, e):
+        self._drag_iid = self.roster_tree.identify_row(e.y)
+        self._drag_y = e.y
+        self._dragging = False
+
+    def _rt_motion(self, e):
+        if self._drag_iid and abs(e.y - self._drag_y) > 8:
+            self._dragging = True
+            self.roster_tree.configure(cursor="sb_v_double_arrow")
+
+    def _rt_release(self, e):
+        self.roster_tree.configure(cursor="")
+        if not self._dragging:
+            return
+        self._dragging = False
+        target = self.roster_tree.identify_row(e.y)
+        if not target or target == self._drag_iid:
+            return
+        src, sg = self._tree_objs.get(self._drag_iid, (None, None))
+        dst, dg = self._tree_objs.get(target, (None, None))
+        if src is None or dst is None:
+            return
+        items = self.select.chars
+        if sg is None and dg is None:
+            self.push_undo()
+            si, di = items.index(src), items.index(dst)
+            items.remove(src)
+            di2 = items.index(dst)
+            items.insert(di2 + 1 if si < di else di2, src)
+            self.commit_roster(select_objs=[src])
+        elif sg is not None and sg is dg:
+            self.push_undo()
+            a, b = sg.members.index(src), sg.members.index(dst)
+            sg.members.insert(b, sg.members.pop(a))
+            self.commit_roster(select_objs=[src])
+        elif sg is None and (dg is not None or isinstance(dst, Group)) and isinstance(src, Entry) \
+                and src.kind(self.blank_words()) == "char":
+            if not self._need_ikemen():
+                return
+            grp = dg if dg is not None else dst
+            self.push_undo()
+            items.remove(src)
+            self._prep_member(src, grp.style)
+            grp.members.append(src)
+            self.commit_roster(select_objs=[src])
+            self.log(f"{self.entry_name(src)} now shares a slot (not saved yet)")
+
+    # ------------------------------------------------------------- layout / preview
+    def load_layout(self):
+        sd = self.sysdef
+        self._layout_loading = True
+        try:
+            if sd and sd.exists:
+                rows = sd.nums("rows", 1, [2])[0]
+                cols = sd.nums("columns", 1, [5])[0]
+                pos = sd.nums("pos", 2, [90, 170])
+                cell = sd.nums("cell.size", 2, [27, 27], repeat=True)
+                sp = sd.nums("cell.spacing", 2, [2, 2], repeat=True)
+                po = sd.nums("portrait.offset", 2, [0, 0])
+                ps = sd.nums("portrait.scale", 2, [1, 1], repeat=True)
+                vals = dict(rows=rows, cols=cols, pos_x=pos[0], pos_y=pos[1], cell_w=cell[0], cell_h=cell[1],
+                            sp_x=sp[0], sp_y=sp[1], po_x=po[0], po_y=po[1], ps_x=ps[0], ps_y=ps[1])
+                for k, v in vals.items():
+                    self.lv[k].set(fmtnum(v))
+                self.lv_showempty.set(sd.nums("showemptyboxes", 1, [0])[0] != 0)
+                self.lv_moveempty.set(sd.nums("moveoveremptyboxes", 1, [0])[0] != 0)
+                self.lv_wrap.set(sd.nums("wrapping", 1, [0])[0] != 0)
+                skip, offsets = sd.cell_mods()
+                spr = sd.nums("portrait.spr", 2, [9000, 0])
+                guides = {}
+                for key, label in GUIDE_KEYS:
+                    if key in sd.values:
+                        guides[label] = tuple(sd.nums(key, 2, [0, 0]))
+                self._fixed = {"localcoord": sd.localcoord, "skip": skip, "offsets": offsets,
+                               "portrait_spr": (int(spr[0]), int(spr[1])), "guides": guides}
+            self._loaded_layout = self._layout_strings()
+        finally:
+            self._layout_loading = False
+        self.layout_dirty = False
+        self.update_title()
+
+    def _layout_strings(self):
+        d = {k: v.get().strip() for k, v in self.lv.items()}
+        d.update(showempty=self.lv_showempty.get(), moveempty=self.lv_moveempty.get(), wrap=self.lv_wrap.get())
+        return d
+
+    def reload_layout(self):
+        if not self.game:
+            return
+        self.sysdef = SystemDef(self.game.system_def)
+        self.load_layout()
+        self.rebuild_roster()
+        self.schedule_preview()
+
+    def _on_layout_change(self, *a):
+        if self._layout_loading:
+            return
+        self.layout_dirty = self._layout_strings() != getattr(self, "_loaded_layout", None)
+        self.update_title()
+        self.schedule_preview(120, roster=True)
+
+    def current_layout(self):
+        g = lambda k, d: _num(self.lv[k].get(), d)  # noqa: E731
+        return {
+            "rows": int(min(400, max(1, g("rows", 1)))), "cols": int(min(400, max(1, g("cols", 1)))),
+            "pos": (g("pos_x", 0), g("pos_y", 0)), "cell": (max(1.0, g("cell_w", 27)), max(1.0, g("cell_h", 27))),
+            "spacing": (g("sp_x", 0), g("sp_y", 0)), "pofs": (g("po_x", 0), g("po_y", 0)),
+            "pscale": (g("ps_x", 1), g("ps_y", 1)), "showempty": self.lv_showempty.get(),
+            "skip": self._fixed["skip"], "offsets": self._fixed["offsets"],
+            "localcoord": self._fixed["localcoord"], "portrait_spr": self._fixed["portrait_spr"],
+            "guides": self._fixed["guides"],
+        }
+
+    def apply_layout(self, res, scale_portraits=True):
+        old = self.current_layout()
+        self.lv["rows"].set(str(res["rows"]))
+        self.lv["cols"].set(str(res["cols"]))
+        self.lv["pos_x"].set(fmtnum(res["pos"][0]))
+        self.lv["pos_y"].set(fmtnum(res["pos"][1]))
+        self.lv["cell_w"].set(fmtnum(res["cell"][0]))
+        self.lv["cell_h"].set(fmtnum(res["cell"][1]))
+        self.lv["sp_x"].set(fmtnum(res["spacing"][0]))
+        self.lv["sp_y"].set(fmtnum(res["spacing"][1]))
+        if scale_portraits:
+            fx = res["cell"][0] / old["cell"][0]
+            fy = res["cell"][1] / old["cell"][1]
+            self.lv["ps_x"].set(f"{old['pscale'][0] * fx:.3g}")
+            self.lv["ps_y"].set(f"{old['pscale'][1] * fy:.3g}")
+            self.lv["po_x"].set(fmtnum(round(old["pofs"][0] * fx)))
+            self.lv["po_y"].set(fmtnum(round(old["pofs"][1] * fy)))
+        self.log(f"Grid set to {res['rows']}×{res['cols']} — check the preview, then Save to system.def")
+
+    def add_row(self):
+        self.lv["rows"].set(str(int(_num(self.lv["rows"].get(), 1)) + 1))
+
+    def add_col(self):
+        self.lv["cols"].set(str(int(_num(self.lv["cols"].get(), 1)) + 1))
+
+    def fit_rows(self):
+        if not self.select:
+            return
+        n = len(self.select.slots())
+        cols = max(1, int(_num(self.lv["cols"].get(), 1)))
+        skip = len(self._fixed["skip"])
+        self.lv["rows"].set(str(max(1, math.ceil((n + skip) / cols))))
+
+    def autofit_dialog(self):
+        if not self.select:
+            return
+        AutoFitDialog(self, self.current_layout(), len(self.select.slots()))
+
+    def save_layout(self, confirm=True):
+        if not self.game:
+            return False
+        if not self.sysdef or not self.sysdef.exists:
+            messagebox.showerror("system.def", "No system.def was found, so the grid can't be saved.\n"
+                                               "Use Paths… to point to your screenpack's system.def.", parent=self)
+            return False
+        L = self.current_layout()
+        sx, sy = L["spacing"]
+        spacing = fmtnum(sx) if sx == sy else f"{fmtnum(sx)},{fmtnum(sy)}"
+        if sx != sy and not self.game.is_ikemen:
+            spacing = fmtnum(sx)
+            self.log("MUGEN only supports one cell.spacing value; using Spacing X.", "warn")
+        new = {
+            "rows": str(L["rows"]), "columns": str(L["cols"]),
+            "pos": f"{fmtnum(L['pos'][0])},{fmtnum(L['pos'][1])}",
+            "cell.size": f"{fmtnum(L['cell'][0])},{fmtnum(L['cell'][1])}", "cell.spacing": spacing,
+            "portrait.offset": f"{fmtnum(L['pofs'][0])},{fmtnum(L['pofs'][1])}",
+            "portrait.scale": f"{fmtnum(L['pscale'][0])},{fmtnum(L['pscale'][1])}",
+            "showemptyboxes": "1" if self.lv_showempty.get() else "0",
+            "moveoveremptyboxes": "1" if self.lv_moveempty.get() else "0",
+            "wrapping": "1" if self.lv_wrap.get() else "0",
+        }
+        defaults = {"portrait.offset": "0,0", "portrait.scale": "1,1", "showemptyboxes": "0",
+                    "moveoveremptyboxes": "0", "wrapping": "0"}
+        sd = self.sysdef
+
+        def numlist(t):
+            out = []
+            for x in re.split(r"[,\s]+", split_comment(t or "")[0].strip()):
+                if x:
+                    try:
+                        out.append(float(x))
+                    except ValueError:
+                        return None
+            return out
+
+        def same(a, b):
+            na, nb = numlist(a), numlist(b)
+            if na is None or nb is None or not na or not nb:
+                return re.sub(r"\s+", "", a or "") == re.sub(r"\s+", "", b or "")
+            if len(na) == 1 and len(nb) > 1:
+                na = na * len(nb)
+            if len(nb) == 1 and len(na) > 1:
+                nb = nb * len(na)
+            return na[:len(nb)] == nb[:len(na)]
+
+        changes = {}
+        for k, v in new.items():
+            old = sd.values.get(k)
+            if old is None:
+                if not same(v, defaults.get(k, "")):
+                    changes[k] = v
+            elif not same(old, v):
+                changes[k] = v
+        for side in ("p1", "p2"):
+            key = f"{side}.cursor.startcell"
+            if key in sd.values:
+                rc = sd.nums(key, 2, [0, 0])
+                if rc[0] >= L["rows"] or rc[1] >= L["cols"]:
+                    changes[key] = f"{min(int(rc[0]), L['rows'] - 1)},{min(int(rc[1]), L['cols'] - 1)}"
+        if not changes:
+            self.layout_dirty = False
+            self.update_title()
+            self.status_var.set("The grid in system.def is already up to date")
+            return True
+        if confirm and not messagebox.askyesno(
+                "Save grid", "Write these values to\n" + str(sd.path) + "\n\n" +
+                "\n".join(f"  {k} = {v}" for k, v in changes.items()) + "\n\nA backup is made first.", parent=self):
+            return False
+        try:
+            for k, v in changes.items():
+                sd.set(k, v)
+            sd.save(self.game.root, self.settings.get("max_backups", 30))
+        except OSError as e:
+            messagebox.showerror("Save", f"Couldn't save system.def:\n{e}", parent=self)
+            return False
+        self.log(f"Saved the select grid to {self.game.rel(sd.path)}: " +
+                 ", ".join(f"{k}={v}" for k, v in changes.items()), "ok")
+        self._loaded_layout = self._layout_strings()
+        self.layout_dirty = False
+        self.update_title()
+        return True
+
+    def _preview_opts_changed(self):
+        self.schedule_preview(10)
+
+    def schedule_preview(self, delay=60, roster=False):
+        if self._preview_job:
+            self.after_cancel(self._preview_job)
+        self._preview_job = self.after(delay, lambda: self.draw_preview(roster))
+
+    def _poll(self):
+        try:
+            if self.portraits.poll():
+                if self.nb.index(self.nb.select()) == 2:
+                    self.schedule_preview(150)
+                self._refresh_detail_portrait()
+        finally:
+            self.after(150, self._poll)
+
+    def _slot_visual(self, slot):
+        bw = self.blank_words()
+        if slot is None:
+            return "none", "", None, 0
+        if isinstance(slot, Group):
+            ents = slot.entries()
+            ci = next((self.entry_char(e) for e in ents if self.entry_char(e)), None)
+            return "group", (self.entry_name(ents[0]) if ents else "slot"), ci, len(ents)
+        k = slot.kind(bw)
+        if k == "char":
+            ci = self.entry_char(slot)
+            return ("char" if ci else "missing"), (ci.name if ci else slot.token), ci, 1
+        return k, "", None, 0
+
+    def _portrait_image(self, ci, L, s, cw, ch):
+        sff = ci.sprite_path()
+        if not sff:
+            return None
+        g, n = L["portrait_spr"]
+        key = (str(sff), g, n)
+        data = self.portraits.get(key)
+        if data is None:
+            self.portraits.request(key, str(sff), str(ci.act_path() or ""), g, n)
+            return None
+        if data is False:
+            return None
+        w, h, rgba, ax, ay = data
+        if self.v_fit_p.get():
+            k = min(cw / w, ch / h)
+            kx = ky = k
+            ax = ay = 0
+        else:
+            cs = _num(ci.info.get("portraitscale"), 0) or (320.0 / ci.localcoord_w() if ci.localcoord_w() > 0 else 1.0)
+            kx, ky = L["pscale"][0] * cs * s, L["pscale"][1] * cs * s
+        tw, th = max(1, min(1024, round(w * kx))), max(1, min(1024, round(h * ky)))
+        pk = (key, tw, th)
+        ph = self._photo_cache.get(pk)
+        if ph is None:
+            try:
+                ph = tk.PhotoImage(data=base64.b64encode(
+                    png_encode_rgba(tw, th, scale_rgba(w, h, rgba, tw, th))).decode("ascii"), format="png")
+            except tk.TclError:
+                return None
+            self._photo_cache[pk] = ph
+        return ph, ax * kx, ay * ky
+
+    def draw_preview(self, roster=False):
+        self._preview_job = None
+        cv = self.pcanvas
+        if len(self._photo_cache) > 3000:
+            self._photo_cache.clear()
+        cv.delete("all")
+        self._cell_hits = []
+        W, H = cv.winfo_width(), cv.winfo_height()
+        if W < 60 or H < 60:
+            return
+        if not self.select:
+            cv.create_text(W / 2, H / 2, text="Open your game folder to see the select screen here",
+                           fill=C["muted"], font=(UI_FONT, 12))
+            self.cap_label.configure(text="")
+            return
+        if roster:
+            self.rebuild_roster()
+        L = self.current_layout()
+        lw, lh = L["localcoord"]
+        s = min((W - 20) / lw, (H - 20) / lh)
+        ox, oy = (W - lw * s) / 2, (H - lh * s) / 2
+
+        def X(x):
+            return ox + x * s
+
+        def Y(y):
+            return oy + y * s
+        cv.create_rectangle(X(0), Y(0), X(lw), Y(lh), fill="#10141d", outline="#3d4761")
+        for frac in (0.25, 0.5, 0.75):
+            cv.create_line(X(lw * frac), Y(0), X(lw * frac), Y(lh), fill="#161c28")
+            cv.create_line(X(0), Y(lh * frac), X(lw), Y(lh * frac), fill="#161c28")
+        cells = compute_cells(L)
+        slots = self.select.slots()
+        cw, ch = L["cell"]
+        cpx, cpy = cw * s, ch * s
+        sel_ids = {id(t) for t in self.selected_top_slots()}
+        show_p, show_n = self.v_show_p.get(), self.v_names.get()
+        fsize = int(max(6, min(10, cpx / 6)))
+        for i, (r, c, x, y) in enumerate(cells):
+            slot = slots[i] if i < len(slots) else None
+            kind, label, ci, count = self._slot_visual(slot)
+            x0, y0, x1, y1 = X(x), Y(y), X(x + cw), Y(y + ch)
+            fill, outline, dash = {
+                "char": ("#273047", "#56627d", None), "group": ("#2b2747", C["purple"], None),
+                "random": ("#3a2f18", C["accent"], None), "missing": ("#3b1d1d", C["danger"], None),
+                "blank": ("#141925" if L["showempty"] else "", "#3a4257", (2, 2)),
+                "none": ("#141925" if L["showempty"] else "", "#262c3b", (1, 3)),
+            }[kind]
+            cv.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline, dash=dash)
+            img = None
+            if show_p and ci:
+                img = self._portrait_image(ci, L, s, cpx, cpy)
+                if img:
+                    ph, axo, ayo = img
+                    if self.v_fit_p.get():
+                        cv.create_image((x0 + x1) / 2, (y0 + y1) / 2, image=ph)
+                    else:
+                        cv.create_image(X(x + L["pofs"][0]) - axo, Y(y + L["pofs"][1]) - ayo, image=ph, anchor="nw")
+            if kind == "random":
+                cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="?", fill=C["accent"],
+                               font=(UI_FONT, int(max(7, min(28, cpy * 0.6))), "bold"))
+            elif label and ((show_n and cpx >= 40) or not img) and cpx >= 14:
+                maxc = max(2, int(cpx / (fsize * 0.62)))
+                txt = label if len(label) <= maxc else label[:maxc - 1] + "…"
+                if img:
+                    cv.create_rectangle(x0, y1 - fsize - 5, x1, y1, fill="#000000", outline="", stipple="gray50")
+                    cv.create_text((x0 + x1) / 2, y1 - (fsize + 4) / 2, text=txt, fill="#ffffff", font=(UI_FONT, fsize))
+                else:
+                    cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=txt, width=max(10, cpx - 2),
+                                   fill=C["danger"] if kind == "missing" else "#dfe4ee", font=(UI_FONT, fsize))
+            if kind == "group":
+                cv.create_text(x1 - 2, y0 + 1, text=f"×{count}", anchor="ne", fill=C["purple"],
+                               font=(UI_FONT, max(7, fsize), "bold"))
+            if slot is not None and id(slot) in sel_ids:
+                cv.create_rectangle(x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline=C["accent"], width=2)
+            self._cell_hits.append((x0, y0, x1, y1, i))
+        for (c, r) in L["skip"]:
+            if r < L["rows"] and c < L["cols"]:
+                x = L["pos"][0] + c * (cw + L["spacing"][0])
+                y = L["pos"][1] + r * (ch + L["spacing"][1])
+                cv.create_rectangle(X(x), Y(y), X(x + cw), Y(y + ch), outline="#3a2a2a", dash=(1, 2))
+                cv.create_line(X(x), Y(y), X(x + cw), Y(y + ch), fill="#3a2a2a")
+        warn = []
+        if cells:
+            bx0 = min(c[2] for c in cells)
+            by0 = min(c[3] for c in cells)
+            bx1 = max(c[2] for c in cells) + cw
+            by1 = max(c[3] for c in cells) + ch
+            if bx0 < 0 or by0 < 0 or bx1 > lw or by1 > lh:
+                cv.create_rectangle(X(bx0), Y(by0), X(bx1), Y(by1), outline=C["warn"], dash=(4, 3))
+                warn.append("part of the grid is off-screen")
+        if self.v_guides.get():
+            for label, (gx, gy) in L["guides"].items():
+                px, py = X(gx), Y(gy)
+                col = "#6f8cff" if "portrait" in label else "#5cc9c9"
+                cv.create_oval(px - 4, py - 4, px + 4, py + 4, outline=col, width=2)
+                cv.create_line(px - 9, py, px + 9, py, fill=col)
+                cv.create_line(px, py - 9, px, py + 9, fill=col)
+                anchor = "nw" if gx < lw / 2 else "ne"
+                cv.create_text(px + (6 if anchor == "nw" else -6), py + 6, text=label, anchor=anchor, fill=col,
+                               font=(UI_FONT, 8))
+        cv.create_text(X(lw) - 4, Y(lh) - 3, text=f"{int(lw)}×{int(lh)}", anchor="se", fill="#3d4761",
+                       font=(UI_FONT, 8))
+        n_slots, n_cells = len(slots), len(cells)
+        over = n_slots - n_cells
+        txt = f"Grid {L['rows']} × {L['cols']} = {n_cells} cells   •   roster has {n_slots} slots   •   "
+        if over > 0:
+            txt += f"✖ {over} slot(s) won't appear on the select screen — add rows/columns or use Auto-Fit"
+            col = C["danger"]
+        else:
+            txt += f"✔ everything fits ({-over} free cell{'s' if -over != 1 else ''})"
+            col = C["ok"]
+        if warn:
+            txt += "   •   ⚠ " + "; ".join(warn)
+            col = C["warn"] if over <= 0 else col
+        self.cap_label.configure(text=txt, fg=col)
+
+    # preview mouse
+    def _pv_hit(self, x, y):
+        for x0, y0, x1, y1, i in self._cell_hits:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return i
+        return None
+
+    def _select_slot_index(self, i):
+        if i is not None and i < len(self._slot_iids):
+            iid = self._slot_iids[i]
+            self.roster_tree.selection_set(iid)
+            self.roster_tree.see(iid)
+
+    def _pv_press(self, e):
+        self._pv_drag = self._pv_hit(e.x, e.y)
+        self._pv_start = (e.x, e.y)
+        self._pv_moved = False
+        if self._pv_drag is not None and self._pv_drag < len(self._slot_iids):
+            self._select_slot_index(self._pv_drag)
+
+    def _pv_motion(self, e):
+        if self._pv_drag is None or self._pv_drag >= len(self._slot_iids):
+            return
+        if abs(e.x - self._pv_start[0]) + abs(e.y - self._pv_start[1]) > 6:
+            self._pv_moved = True
+            self.pcanvas.delete("ghost")
+            self.pcanvas.create_rectangle(e.x - 14, e.y - 14, e.x + 14, e.y + 14, outline=C["accent"], width=2,
+                                          dash=(3, 2), tags="ghost")
+            self.pcanvas.configure(cursor="fleur")
+
+    def _pv_release(self, e):
+        self.pcanvas.delete("ghost")
+        self.pcanvas.configure(cursor="")
+        src, self._pv_drag = self._pv_drag, None
+        if not getattr(self, "_pv_moved", False) or src is None:
+            return
+        dst = self._pv_hit(e.x, e.y)
+        slots = self.select.slots() if self.select else []
+        if dst is None or dst == src or src >= len(slots):
+            return
+        a = slots[src]
+        self.push_undo()
+        if dst < len(slots):
+            self.select.swap(a, slots[dst])
+        else:
+            blank = Entry(token=self.blank_token(), indent=a.indent if isinstance(a, Entry) else "")
+            self.select.replace(a, blank)
+            while len(self.select.slots()) < dst:
+                self.select.append(Entry(token=self.blank_token()))
+            self.select.append(a)
+        self.commit_roster(select_objs=[a])
+        self.log("Moved a slot in the preview (not saved yet)")
+
+    def _pv_menu(self, e):
+        i = self._pv_hit(e.x, e.y)
+        if i is None:
+            return
+        if i < len(self._slot_iids):
+            self._select_slot_index(i)
+            self._slot_menu(e)
+        else:
+            m = dark_menu(self)
+            m.add_command(label="Fill up to here with empty slots",
+                          command=lambda: self._fill_blanks_to(i))
+            m.tk_popup(e.x_root, e.y_root)
+
+    def _fill_blanks_to(self, i):
+        if not self.select:
+            return
+        self.push_undo()
+        while len(self.select.slots()) <= i:
+            self.select.append(Entry(token=self.blank_token()))
+        self.commit_roster()
+
+    def backups_dialog(self):
+        if self.require_game():
+            BackupsDialog(self)
+
+
+def main():
+    if IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001
+            pass
+    files = [a for a in sys.argv[1:] if Path(a).exists()]
+    app = App(files)
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
