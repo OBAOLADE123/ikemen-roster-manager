@@ -35,11 +35,18 @@ A desktop app for installing, arranging and removing characters and stages in **
 - Drawn from your screenpack: the select background, the cell box sprite, the Random icon and every character's portrait.
 - Shows the P1/P2 portrait and name positions, and warns about overflowing slots or a grid that goes off-screen.
 - Edit rows, columns, cell size, spacing and position, or let **Auto-Fit** find the largest cells that fit a screen area you choose.
+- **Zoom and pan**: use the mouse wheel, the − / + buttons or Ctrl +/−. **Zoom to Grid** fills the view with your grid and **Fit Screen** shows the whole screen. Drag empty space, or middle-drag, to pan.
 - Drag cells in the preview to rearrange the roster. Hover a cell to see its details.
 
 ### Arcade order
 - Characters grouped by arcade or survival order. You can change the order of many characters at once.
 - **Max matches** editor for `arcade`, `team`, `timeattack` and `survival` in `[Options]`.
+
+### Updates
+- **Built-in updater**: checks this GitHub repo when the app starts (at most every 6 hours), and from **Help → Check for Updates…**
+- When a newer version is available, it shows what's new and **Update Now** downloads it. Your current version is kept as `ikemen_manager.py.bak`.
+- **Skip This Version** stops reminders for that release. Turn off the start-up check in **Settings**.
+- If you run the `.exe` build, the updater opens the GitHub page instead, so you can download the new version or rebuild the exe.
 
 ### Game tools
 - **Launch Game** (Ctrl+M).
@@ -91,6 +98,8 @@ Preview colours: **purple** = shared slot, **gold** = Random, **red** = characte
 | Ctrl+M | Launch the game |
 | Ctrl+L | Lock or unlock the selected cell |
 | Ctrl+C / Ctrl+V | Copy or paste slots (roster or preview) |
+| Mouse wheel / Ctrl++ / Ctrl+− | Zoom the preview in or out |
+| Ctrl+0 / Ctrl+G | Fit Screen / Zoom to Grid |
 | Enter / double-click | Properties |
 | Delete | Remove the selected slot |
 
@@ -103,12 +112,39 @@ Preview colours: **purple** = shared slot, **gold** = Random, **red** = characte
 - Locked cells are remembered by the app for each `select.def`. Nothing extra is written into your game files.
 - Backups are stored in `<game folder>/_manager_backups/`.
 
+## Publishing a new version (for the maintainer)
+
+The updater compares `APP_VERSION` at the top of `ikemen_manager.py` on the **main** branch with the version the user is running. To release an update:
+
+1. Raise `APP_VERSION`, for example from `1.2.0` to `1.2.1`.
+2. Add a `## 1.2.1 — date` section at the top of `CHANGELOG.md`. The updater shows it to users.
+3. Upload `ikemen_manager.py` and `CHANGELOG.md` to the main branch.
+
+No GitHub Release is needed.
+
 ## Credits
 
 - Made by **OBAOLADE123**.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.2.0 — 2026-12-08
+**Added**
+- **Zoom and pan in the select screen preview**:
+  - zoom with the mouse wheel (it zooms toward the cursor), the − / + buttons, Ctrl+plus / Ctrl+minus, or the View menu
+  - zoom range 25 % to 1200 %
+  - **Fit Screen** (Ctrl+0) and **Zoom to Grid** (Ctrl+G)
+  - pan by dragging empty space or with the middle mouse button
+- **Auto-updater linked to this GitHub repository**:
+  - checks the main branch at start-up (at most every 6 hours) and from **Help → Check for Updates…**
+  - shows the new changelog entries, then offers **Update Now**, **Later** or **Skip This Version**
+  - downloads the new version, checks that it's complete, keeps a `.bak` copy of the old version and restarts
+  - the `.exe` build opens the GitHub page instead
+- **Help → Open GitHub Page**, and a Settings option to turn off the start-up update check.
+
+**Changed**
+- Big screenpack backgrounds and portraits are drawn at a capped resolution and enlarged by Tk, and backgrounds are cropped to the visible area when zoomed in. Zooming stays responsive even with Screenpack art on.
 
 ### 1.1.0 — 2026-12-08
 **Added**

@@ -44,13 +44,19 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
+import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 IS_WIN = os.name == "nt"
+GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
+GITHUB_BRANCH = "main"
+REPO_URL = f"https://github.com/{GITHUB_REPO}"
+RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/"
 SETTINGS_FILE = Path.home() / ".ikemen_char_stage_manager.json"
 JUNK_NAMES = {"__macosx", ".ds_store", "thumbs.db", "desktop.ini"}
 ARCHIVE_EXTS = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".tbz2", ".txz")
@@ -73,6 +79,9 @@ DEFAULT_SETTINGS = {
     "show_names": True,
     "show_guides": True,
     "max_backups": 30,
+    "check_updates": True,       # look for a newer version on GitHub at start-up
+    "last_update_check": 0,
+    "skip_version": "",
 }
 
 
@@ -2136,6 +2145,69 @@ def open_in_editor(p):
         open_path(p)
 
 
+# ============================================================================
+# Updates from GitHub
+# ============================================================================
+def parse_version(v) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", str(v))[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def http_get(url, timeout=20) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"IkemenRosterManager/{APP_VERSION}",
+                                               "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+        return r.read()
+
+
+def fetch_latest():
+    """Return (remote_version, script_bytes, changelog_text) from the GitHub main branch."""
+    src = http_get(RAW_BASE + "ikemen_manager.py")
+    m = re.search(rb'^APP_VERSION\s*=\s*"([^"]+)"', src, re.M)
+    if not m:
+        raise RuntimeError("The file on GitHub doesn't look like Roster Manager.")
+    notes = ""
+    try:
+        notes = http_get(RAW_BASE + "CHANGELOG.md").decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        pass
+    return m.group(1).decode(), src, notes
+
+
+def changelog_since(text, current):
+    """Changelog sections newer than `current` (sections start with '## <version>')."""
+    out, keep = [], False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        m = re.match(r"^#{2,3}\s*\[?v?(\d+(?:\.\d+)*)", line)
+        if m:
+            keep = parse_version(m.group(1)) > parse_version(current)
+        if keep:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def running_script():
+    if getattr(sys, "frozen", False):
+        return None
+    try:
+        return Path(__file__).resolve()
+    except NameError:
+        return None
+
+
+def install_update(src: bytes, target: Path) -> Path:
+    """Replace the running script with src (after checking it), keeping a .bak copy."""
+    compile(src, str(target), "exec")
+    if b"def main(" not in src or b"APP_VERSION" not in src:
+        raise RuntimeError("The downloaded file is incomplete.")
+    backup = target.with_name(target.name + ".bak")
+    shutil.copy2(target, backup)
+    tmp = target.with_name(target.name + ".new")
+    tmp.write_bytes(src)
+    os.replace(tmp, target)
+    return backup
+
+
 class PortraitLoader:
     """Background loader for small portraits (keeps the GUI responsive)."""
 
@@ -2862,6 +2934,32 @@ class BackupsDialog(tk.Toplevel):
 # 1.1.0 — VSelect-style features (properties editor, locks, order, art, menus)
 # Feature ideas inspired by VSelect by tunglashor (https://vselect.neocities.org).
 # ============================================================================
+ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
+
+
+def crop_scale_rgba(w, h, rgba, sx0, sy0, sx1, sy1, tw, th):
+    """Nearest-neighbour scale of the source rectangle (sx0,sy0)-(sx1,sy1) to tw x th."""
+    xs = [min(w - 1, max(0, int(sx0 + (x + 0.5) * (sx1 - sx0) / tw))) * 4 for x in range(tw)]
+    out = []
+    for y in range(th):
+        base = min(h - 1, max(0, int(sy0 + (y + 0.5) * (sy1 - sy0) / th))) * w * 4
+        out.append(b"".join(rgba[base + xx:base + xx + 4] for xx in xs))
+    return b"".join(out)
+
+
+def rgba_photo(w, h, rgba, tw, th, crop=None, limit=400_000):
+    """PhotoImage of the sprite scaled to tw x th. Big results are built at a lower resolution
+    and enlarged by Tk (fast), so zooming never stalls for long."""
+    m = math.ceil(math.sqrt(tw * th / limit)) if tw * th > limit else 1
+    bw, bh = max(1, round(tw / m)), max(1, round(th / m))
+    if crop:
+        px = crop_scale_rgba(w, h, rgba, *crop, bw, bh)
+    else:
+        px = scale_rgba(w, h, rgba, bw, bh)
+    ph = tk.PhotoImage(data=base64.b64encode(png_encode_rgba(bw, bh, px)).decode("ascii"), format="png")
+    return ph.zoom(m) if m > 1 else ph
+
+
 ORDER_CHOICES = [("", "Default (1)")] + [(str(i), str(i)) for i in range(1, 11)]
 CHAR_SPECS = [
     # key, label, kind, options, ikemen_only, tab, help
@@ -3046,6 +3144,46 @@ class PropsDialog(tk.Toplevel):
         self.destroy()
 
 
+class UpdateDialog(tk.Toplevel):
+    def __init__(self, app, remote, notes, can_install):
+        super().__init__(app)
+        self.withdraw()
+        self.choice = None
+        self.title("Update available")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        self.geometry("620x460")
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Version {remote} is available", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(body, text=f"You have {APP_VERSION}.  What's new:", style="Muted.TLabel").pack(anchor="w",
+                                                                                              pady=(2, 8))
+        txt = tk.Text(body, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word", font=(UI_FONT, 10),
+                      highlightthickness=0, padx=10, pady=8)
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", notes or "No changelog was found for this version.")
+        txt.configure(state="disabled")
+        if not can_install:
+            ttk.Label(body, text="You're running the .exe version, so download the new version from GitHub "
+                                 "(or rebuild the exe with Build EXE.bat).", style="Muted.TLabel",
+                      wraplength=580).pack(anchor="w", pady=(8, 0))
+        bar = ttk.Frame(self, padding=(16, 0, 16, 14))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Skip This Version", command=lambda: self._set("skip")).pack(side="left")
+        ttk.Button(bar, text="Later", command=lambda: self._set("later")).pack(side="right")
+        if can_install:
+            ttk.Button(bar, text="Update Now", style="Accent.TButton",
+                       command=lambda: self._set("update")).pack(side="right", padx=8)
+        ttk.Button(bar, text="Open GitHub Page", command=lambda: self._set("open")).pack(side="right",
+                                                                                        padx=(0, 8 if not can_install else 0))
+        self.bind("<Escape>", lambda e: self._set("later"))
+        show_modal(self, app)
+
+    def _set(self, c):
+        self.choice = c
+        self.destroy()
+
+
 class VSelectFeatures:
     """Mixin with the 1.1.0 features. Relies on attributes created by App."""
 
@@ -3095,16 +3233,107 @@ class VSelectFeatures:
                          (self.v_fit_p, "Fit Portraits to Cells"), (self.v_names, "Names"),
                          (self.v_guides, "Guides"), (self.v_hidden, "Show Hidden Characters")):
             vm.add_checkbutton(label=txt, variable=var, command=self._preview_opts_changed)
+        vm.add_separator()
+        vm.add_command(label="Zoom In", accelerator="Ctrl++", command=lambda: self.pv_zoom_step(1))
+        vm.add_command(label="Zoom Out", accelerator="Ctrl+-", command=lambda: self.pv_zoom_step(-1))
+        vm.add_command(label="Fit Screen", accelerator="Ctrl+0", command=self.pv_zoom_fit)
+        vm.add_command(label="Zoom to Grid", accelerator="Ctrl+G", command=self.pv_zoom_grid)
         mb.add_cascade(label="View", menu=vm)
         hm = tk.Menu(mb, tearoff=0)
+        hm.add_command(label="Check for Updates…", command=lambda: self.check_updates(silent=False))
+        hm.add_command(label="Open GitHub Page", command=self.open_github)
+        hm.add_separator()
         hm.add_command(label="About…", command=self.show_about)
         mb.add_cascade(label="Help", menu=hm)
         self.config(menu=mb)
 
+    # ---------------------------------------------------------------- updates
+    def _auto_update_check(self):
+        if self.settings.get("check_updates", True) and \
+                time.time() - float(self.settings.get("last_update_check", 0) or 0) > 6 * 3600:
+            self.check_updates(silent=True)
+
+    def check_updates(self, silent=False):
+        if getattr(self, "_update_running", False):
+            return
+        self._update_running = True
+        if not silent:
+            self.status_var.set("Checking GitHub for updates…")
+
+        def work():
+            try:
+                res, err = fetch_latest(), None
+            except Exception as e:  # noqa: BLE001
+                res, err = None, e
+            self._ui_queue.put(lambda: self._update_result(res, err, silent))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_result(self, res, err, silent):
+        self._update_running = False
+        self.settings["last_update_check"] = time.time()
+        self.settings.save()
+        if err is not None:
+            if silent:
+                self.status_var.set("Couldn't check for updates (offline?)")
+            else:
+                messagebox.showerror("Check for updates", f"Couldn't reach GitHub:\n{err}", parent=self)
+            return
+        remote, src, notes = res
+        if parse_version(remote) <= parse_version(APP_VERSION):
+            if silent:
+                self.status_var.set(f"Roster Manager {APP_VERSION} is up to date")
+            else:
+                messagebox.showinfo("Check for updates", f"You have the latest version ({APP_VERSION}).", parent=self)
+            return
+        if silent and self.settings.get("skip_version") == remote:
+            return
+        self.log(f"Version {remote} is available on GitHub", "ok")
+        choice = UpdateDialog(self, remote, changelog_since(notes, APP_VERSION), running_script() is not None).choice
+        if choice == "skip":
+            self.settings["skip_version"] = remote
+            self.settings.save()
+        elif choice == "open":
+            self.open_github()
+        elif choice == "update":
+            self._apply_update(src, remote)
+
+    def _apply_update(self, src, remote):
+        target = running_script()
+        if target is None:
+            self.open_github()
+            return
+        if not self.confirm_discard():
+            return
+        try:
+            backup = install_update(src, target)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Update", f"The update couldn't be installed:\n{e}", parent=self)
+            return
+        self.log(f"Updated to {remote}. The old version was kept as {backup.name}", "ok")
+        if messagebox.askyesno("Updated", f"Roster Manager was updated to {remote}.\n\nRestart now to use it?",
+                               parent=self):
+            self._restart(target)
+
+    def _restart(self, target):
+        self.settings.save()
+        exe = sys.executable
+        if IS_WIN and Path(exe).name.lower() == "python.exe" and Path(exe).with_name("pythonw.exe").is_file():
+            exe = str(Path(exe).with_name("pythonw.exe"))
+        try:
+            subprocess.Popen([exe, str(target)], cwd=str(target.parent))
+        except OSError as e:
+            messagebox.showerror("Restart", f"Please start Roster Manager again yourself.\n{e}", parent=self)
+            return
+        self.destroy()
+
+    def open_github(self):
+        import webbrowser
+        webbrowser.open(REPO_URL)
+
     def show_about(self):
         messagebox.showinfo(
             "About", f"{APP_NAME}\nVersion {APP_VERSION}\n\nBy OBAOLADE123\n"
-                     "https://github.com/OBAOLADE123/ikemen-roster-manager\n\n"
+                     f"{REPO_URL}\n\n"
                      "Visual select-screen editing ideas (properties panel, locked cells, excluded characters, "
                      "order/max matches editor, screenpack art preview) were inspired by VSelect by tunglashor "
                      "(vselect.neocities.org).", parent=self)
@@ -3760,21 +3989,54 @@ class VSelectFeatures:
         if data is False:
             return None
         w, h, rgba, ax, ay = data
-        tw, th = max(1, min(4096, round(w * sx))), max(1, min(4096, round(h * sy)))
+        tw, th = max(1, min(6000, round(w * sx))), max(1, min(6000, round(h * sy)))
         pk = (key, tw, th)
         ph = self._photo_cache.get(pk)
         if ph is None:
             try:
-                ph = tk.PhotoImage(data=base64.b64encode(
-                    png_encode_rgba(tw, th, scale_rgba(w, h, rgba, tw, th))).decode("ascii"), format="png")
+                ph = rgba_photo(w, h, rgba, tw, th)
             except tk.TclError:
                 return None
             self._photo_cache[pk] = ph
         return ph, ax * sx, ay * sy, tw, th
 
+    def _motif_data(self, g, n):
+        sff = self._fixed.get("motif_sff")
+        if not sff:
+            return None, None
+        key = (str(sff), int(g), int(n))
+        data = self.portraits.get(key)
+        if data is None:
+            self.portraits.request(key, str(sff), "", int(g), int(n))
+        return key, (data or None)
+
     def _draw_bg_layer(self, cv, layer, X, Y, s, lw, lh):
+        W, H = cv.winfo_width(), cv.winfo_height()
         for el in self._fixed.get("bg", []):
             if el["layer"] != layer:
+                continue
+            key, data = self._motif_data(*el["spr"])
+            if not data:
+                continue
+            w, h, rgba, ax, ay = data
+            tw, th = w * s, h * s
+            if tw * th > 2.5 * W * H and not el["tile"][0] and not el["tile"][1]:
+                x0, y0 = X(lw / 2 + el["start"][0]) - ax * s, Y(el["start"][1]) - ay * s
+                vx0, vy0 = max(x0, 0), max(y0, 0)
+                vx1, vy1 = min(x0 + tw, W), min(y0 + th, H)
+                if vx1 - vx0 < 1 or vy1 - vy0 < 1:
+                    continue
+                crop = ((vx0 - x0) / s, (vy0 - y0) / s, (vx1 - x0) / s, (vy1 - y0) / s)
+                vw, vh = int(vx1 - vx0), int(vy1 - vy0)
+                pk = (key, "crop", vw, vh) + tuple(round(c, 1) for c in crop)
+                ph = self._photo_cache.get(pk)
+                if ph is None:
+                    try:
+                        ph = rgba_photo(w, h, rgba, vw, vh, crop=crop)
+                    except tk.TclError:
+                        continue
+                    self._photo_cache[pk] = ph
+                cv.create_image(vx0, vy0, image=ph, anchor="nw")
                 continue
             res = self._motif_photo(el["spr"][0], el["spr"][1], s, s)
             if not res:
@@ -3819,8 +4081,11 @@ class VSelectFeatures:
             self.rebuild_roster()
         L = self.current_layout()
         lw, lh = L["localcoord"]
-        s = min((W - 20) / lw, (H - 20) / lh)
-        ox, oy = (W - lw * s) / 2, (H - lh * s) / 2
+        fit = min((W - 20) / lw, (H - 20) / lh)
+        s = fit * self._pv_zoom
+        ox = (W - lw * s) / 2 + self._pv_pan[0]
+        oy = (H - lh * s) / 2 + self._pv_pan[1]
+        self._pv_geom = (fit, ox, oy, s, W, H, lw, lh)
 
         def X(x):
             return ox + x * s
@@ -3977,10 +4242,19 @@ class VSelectFeatures:
         self._pv_drag = self._pv_hit(e.x, e.y)
         self._pv_start = (e.x, e.y)
         self._pv_moved = False
+        self._pv_panning = None
         if self._pv_drag is not None and self._pv_drag < len(self._grid_iids):
             self._select_slot_index(self._pv_drag)
+        elif self._pv_drag is None:
+            self._pv_panning = (e.x, e.y, list(self._pv_pan))
+            self.pcanvas.configure(cursor="fleur")
 
     def _pv_motion(self, e):
+        if self._pv_panning:
+            x, y, pan = self._pv_panning
+            self._pv_pan = [pan[0] + e.x - x, pan[1] + e.y - y]
+            self.schedule_preview(10)
+            return
         if self._pv_drag is None or self._pv_drag >= len(self._grid_iids):
             return
         if abs(e.x - self._pv_start[0]) + abs(e.y - self._pv_start[1]) > 6:
@@ -3989,6 +4263,70 @@ class VSelectFeatures:
             self.pcanvas.create_rectangle(e.x - 14, e.y - 14, e.x + 14, e.y + 14, outline=C["accent"], width=2,
                                           dash=(3, 2), tags="ghost")
             self.pcanvas.configure(cursor="fleur")
+
+    def _pv_pan_start(self, e):
+        self._pv_panning = (e.x, e.y, list(self._pv_pan))
+        self.pcanvas.configure(cursor="fleur")
+
+    def _pv_pan_end(self, e=None):
+        self._pv_panning = None
+        self.pcanvas.configure(cursor="")
+
+    def _pv_wheel(self, e, direction=None):
+        if direction is None:
+            direction = 1 if getattr(e, "delta", 0) > 0 else -1
+        self.pv_zoom_step(direction, e.x, e.y)
+        return "break"
+
+    def pv_zoom_to(self, z, cx=None, cy=None):
+        z = max(ZOOM_STEPS[0], min(ZOOM_STEPS[-1], z))
+        g = getattr(self, "_pv_geom", None)
+        if g:
+            fit, ox, oy, s, W, H, lw, lh = g
+            if cx is None:
+                cx, cy = W / 2, H / 2
+            wx, wy = (cx - ox) / s, (cy - oy) / s
+            s2 = fit * z
+            self._pv_pan = [cx - wx * s2 - (W - lw * s2) / 2, cy - wy * s2 - (H - lh * s2) / 2]
+        self._pv_zoom = z
+        self.zoom_var.set(f"{round(z * 100)}%")
+        self.schedule_preview(10)
+
+    def pv_zoom_step(self, direction, cx=None, cy=None):
+        z = self._pv_zoom
+        if direction > 0:
+            nz = next((v for v in ZOOM_STEPS if v > z + 1e-6), ZOOM_STEPS[-1])
+        else:
+            nz = next((v for v in reversed(ZOOM_STEPS) if v < z - 1e-6), ZOOM_STEPS[0])
+        self.pv_zoom_to(nz, cx, cy)
+
+    def pv_zoom_fit(self):
+        self._pv_pan = [0.0, 0.0]
+        self._pv_zoom = 1.0
+        self.zoom_var.set("100%")
+        self.schedule_preview(10)
+
+    def pv_zoom_grid(self):
+        g = getattr(self, "_pv_geom", None)
+        if not g or not self.select:
+            return
+        fit, ox, oy, s, W, H, lw, lh = g
+        L = self.current_layout()
+        cells = compute_cells(L)[:max(1, len(self.grid_slots()))] or compute_cells(L)
+        if not cells:
+            return
+        bx0 = min(c[2] for c in cells)
+        by0 = min(c[3] for c in cells)
+        bx1 = max(c[2] for c in cells) + L["cell"][0]
+        by1 = max(c[3] for c in cells) + L["cell"][1]
+        z = min((W - 60) / max(1.0, (bx1 - bx0) * fit), (H - 60) / max(1.0, (by1 - by0) * fit))
+        z = max(ZOOM_STEPS[0], min(ZOOM_STEPS[-1], z))
+        s2 = fit * z
+        cxw, cyw = (bx0 + bx1) / 2, (by0 + by1) / 2
+        self._pv_pan = [W / 2 - cxw * s2 - (W - lw * s2) / 2, H / 2 - cyw * s2 - (H - lh * s2) / 2]
+        self._pv_zoom = z
+        self.zoom_var.set(f"{round(z * 100)}%")
+        self.schedule_preview(10)
 
     def _pv_hover(self, e):
         i = self._pv_hit(e.x, e.y)
@@ -4020,6 +4358,10 @@ class VSelectFeatures:
     def _pv_release(self, e):
         self.pcanvas.delete("ghost")
         self.pcanvas.configure(cursor="")
+        if self._pv_panning:
+            self._pv_panning = None
+            self._pv_drag = None
+            return
         src, self._pv_drag = self._pv_drag, None
         if not getattr(self, "_pv_moved", False) or src is None:
             return
@@ -4106,6 +4448,15 @@ class App(VSelectFeatures, tk.Tk):
         self._grid_iids = []
         self._pin = None
         self._order_objs = {}
+        self._pv_zoom = 1.0
+        self._pv_pan = [0.0, 0.0]
+        self._pv_panning = None
+        self._ui_queue = queue.Queue()
+        self._update_running = False
+        self._pv_geom = None
+        self._pv_last_hover = None
+        self._pv_moved = False
+        self._pv_start = (0, 0)
         self._tree_objs = {}
         self._fixed = {"localcoord": (320.0, 240.0), "skip": set(), "offsets": {}, "portrait_spr": (9000, 0),
                        "guides": {}}
@@ -4125,6 +4476,7 @@ class App(VSelectFeatures, tk.Tk):
             self.after(300, self._welcome)
         if files:
             self.after(700, lambda: self._run_install([Path(f) for f in files]))
+        self.after(3000, self._auto_update_check)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -4356,9 +4708,25 @@ class App(VSelectFeatures, tk.Tk):
         self.pcanvas.bind("<Double-1>", lambda e: self.roster_edit())
         self.pcanvas.bind("<Button-3>", self._pv_menu)
         self.pcanvas.bind("<Motion>", self._pv_hover)
+        self.pcanvas.bind("<MouseWheel>", self._pv_wheel)
+        self.pcanvas.bind("<Button-4>", lambda e: self._pv_wheel(e, 1))
+        self.pcanvas.bind("<Button-5>", lambda e: self._pv_wheel(e, -1))
+        self.pcanvas.bind("<ButtonPress-2>", self._pv_pan_start)
+        self.pcanvas.bind("<B2-Motion>", self._pv_motion)
+        self.pcanvas.bind("<ButtonRelease-2>", self._pv_pan_end)
         self.pcanvas.bind("<Control-c>", lambda e: self.roster_copy())
         self.pcanvas.bind("<Control-v>", lambda e: self.roster_paste())
         self.pcanvas.bind("<Return>", lambda e: self.roster_edit())
+        zbar = ttk.Frame(right)
+        zbar.pack(fill="x", pady=(0, 2))
+        self.zoom_var = tk.StringVar(value="100%")
+        ttk.Button(zbar, text="−", width=3, command=lambda: self.pv_zoom_step(-1)).pack(side="left")
+        ttk.Label(zbar, textvariable=self.zoom_var, width=6, anchor="center").pack(side="left", padx=4)
+        ttk.Button(zbar, text="+", width=3, command=lambda: self.pv_zoom_step(1)).pack(side="left")
+        ttk.Button(zbar, text="Fit Screen", command=self.pv_zoom_fit).pack(side="left", padx=(8, 4))
+        ttk.Button(zbar, text="Zoom to Grid", command=self.pv_zoom_grid).pack(side="left")
+        ttk.Label(zbar, text="Mouse wheel zooms  •  drag empty space (or middle-drag) to pan",
+                  style="Muted.TLabel").pack(side="right")
         self.cap_label = tk.Label(right, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
                                   anchor="w", justify="left")
         self.cap_label.pack(fill="x")
@@ -4407,6 +4775,13 @@ class App(VSelectFeatures, tk.Tk):
         self.bind_all("<Control-o>", lambda e: self.install_archives())
         self.bind_all("<Control-m>", guarded(self.launch_game))
         self.bind_all("<Control-l>", guarded(self.roster_toggle_lock))
+        on_sel = lambda fn: guarded(lambda: self.nb.index(self.nb.select()) == 2 and fn())  # noqa: E731
+        for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.bind_all(seq, on_sel(lambda: self.pv_zoom_step(1)))
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.bind_all(seq, on_sel(lambda: self.pv_zoom_step(-1)))
+        self.bind_all("<Control-Key-0>", on_sel(self.pv_zoom_fit))
+        self.bind_all("<Control-g>", on_sel(self.pv_zoom_grid))
 
     # ------------------------------------------------------------- helpers
     def log(self, msg, level="info"):
@@ -4661,6 +5036,8 @@ class App(VSelectFeatures, tk.Tk):
              "options": [("trash", "Send to the Recycle Bin (recommended)"), ("permanent", "Delete permanently")],
              "value": s.get("delete_mode", "trash")},
             {"key": "max_backups", "label": "Backups to keep per file", "value": s.get("max_backups", 30)},
+            {"key": "check_updates", "label": "Check GitHub for a new version when the app starts", "kind": "check",
+             "value": s.get("check_updates", True)},
         ]).result
         if not r:
             return
@@ -5632,6 +6009,15 @@ class App(VSelectFeatures, tk.Tk):
         self._preview_job = self.after(delay, lambda: self.draw_preview(roster))
 
     def _poll(self):
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Error: {e}", "err")
         try:
             if self.portraits.poll():
                 if self.nb.index(self.nb.select()) == 2:
@@ -5665,8 +6051,7 @@ class App(VSelectFeatures, tk.Tk):
         ph = self._photo_cache.get(pk)
         if ph is None:
             try:
-                ph = tk.PhotoImage(data=base64.b64encode(
-                    png_encode_rgba(tw, th, scale_rgba(w, h, rgba, tw, th))).decode("ascii"), format="png")
+                ph = rgba_photo(w, h, rgba, tw, th)
             except tk.TclError:
                 return None
             self._photo_cache[pk] = ph

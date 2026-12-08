@@ -2,6 +2,23 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.2.0 — 2026-12-08
+**Added**
+- **Zoom and pan in the select screen preview**:
+  - zoom with the mouse wheel (it zooms toward the cursor), the − / + buttons, Ctrl+plus / Ctrl+minus, or the View menu
+  - zoom range 25 % to 1200 %
+  - **Fit Screen** (Ctrl+0) and **Zoom to Grid** (Ctrl+G)
+  - pan by dragging empty space or with the middle mouse button
+- **Auto-updater linked to this GitHub repository**:
+  - checks the main branch at start-up (at most every 6 hours) and from **Help → Check for Updates…**
+  - shows the new changelog entries, then offers **Update Now**, **Later** or **Skip This Version**
+  - downloads the new version, checks that it's complete, keeps a `.bak` copy of the old version and restarts
+  - the `.exe` build opens the GitHub page instead
+- **Help → Open GitHub Page**, and a Settings option to turn off the start-up update check.
+
+**Changed**
+- Big screenpack backgrounds and portraits are drawn at a capped resolution and enlarged by Tk, and backgrounds are cropped to the visible area when zoomed in. Zooming stays responsive even with Screenpack art on.
+
 ## 1.1.0 — 2026-12-08
 **Added**
 - **Properties editor** for roster entries, with tabs:
