@@ -6,23 +6,47 @@ A desktop app for installing, arranging and removing characters and stages in **
 
 ## Features
 
+### Installing
 - **One-click installs** from `.zip` files. `.7z` and `.rar` work through 7-Zip, WinRAR or Windows' built-in `tar`. Extracted folders work too.
-  - Detects characters and stages automatically, or you can force *everything is a character* / *everything is a stage*.
-  - If an archive has no folder of its own, a folder named after the archive is created.
-  - A review screen comes before anything is copied: rename folders, pick the `.def`, skip items, and choose what happens when a folder already exists.
-  - Stage file paths (`spr`, `bgmusic`) are fixed automatically after a loose stage is moved into its own folder.
-  - Archives with Japanese (Shift-JIS) file names extract correctly.
-- **select.def editor**
-  - Add, remove and reorder with drag-and-drop. Empty slots, Random, home stages and parameters. Undo and redo.
-  - Comments and lines you don't touch stay exactly as they were.
+- Detects characters and stages automatically, or you can force *everything is a character* / *everything is a stage*.
+- If an archive has no folder of its own, a folder named after the archive is created.
+- A review screen comes before anything is copied: rename folders, pick the `.def`, skip items, and choose what happens when a folder already exists.
+- Stage file paths (`spr`, `bgmusic`) are fixed automatically after a loose stage is moved into its own folder.
+- Archives with Japanese (Shift-JIS) file names extract correctly.
+
+### Roster (`select.def`)
+- Add, remove and reorder with drag-and-drop. Empty slots, Random, Replace, and Copy/Paste slots as `select.def` text. Undo and redo.
+- **Properties editor** for every parameter MUGEN and Ikemen GO understand, grouped into tabs. Parameters it doesn't know go in a *Custom* tab, so nothing is lost. The editor covers:
+  - home stage, music, arcade and survival order, `includestage`, plus the extra music settings for the final round, low life and victory
+  - `hidden`, `exclude` and forced AI level
+  - versus and victory screens, rounds, time, single and bonus
+  - arcade and ratio paths
+  - `unlock` (Lua)
+  - `select`, `next` and `previous` for characters in a shared slot
+- **Stage properties** for stages in the stage select list (music, unlock and more).
 - **Several characters in one slot** (Ikemen GO): select characters and click *Share One Slot*, or drag one onto a shared slot.
   - Supports both the older `slot = { … }` syntax and the newer `slot { … }` syntax, and detects which one your files use.
-- **Live select-screen preview** from your screenpack's `system.def`.
-  - Shows real character portraits, the P1/P2 portrait and name positions, and warns about overflowing slots or a grid that goes off-screen.
-  - Edit rows, columns, cell size, spacing and position, or let **Auto-Fit** find the largest cells that fit a screen area you choose.
-  - Drag cells in the preview to rearrange the roster.
+- **Exclude from the grid** (Ikemen `exclude=1`): the character takes no cell but can still appear as an AI opponent.
+- **Hidden characters** (`hidden=1/2/3`) are marked in the preview.
+- **Locked cells**: lock a cell and its character stays put while you insert, move or remove others.
+- Comments and lines you don't touch stay exactly as they were.
+
+### Select screen preview (`system.def`)
+- Drawn from your screenpack: the select background, the cell box sprite, the Random icon and every character's portrait.
+- Shows the P1/P2 portrait and name positions, and warns about overflowing slots or a grid that goes off-screen.
+- Edit rows, columns, cell size, spacing and position, or let **Auto-Fit** find the largest cells that fit a screen area you choose.
+- Drag cells in the preview to rearrange the roster. Hover a cell to see its details.
+
+### Arcade order
+- Characters grouped by arcade or survival order. You can change the order of many characters at once.
+- **Max matches** editor for `arcade`, `team`, `timeattack` and `survival` in `[Options]`.
+
+### Game tools
+- **Launch Game** (Ctrl+M).
+- **Make This Screenpack the Default**: writes it into `save/config.ini`, `save/config.json` or `data/mugen.cfg`.
+- **Open Screenpack (system.def)…** switches to another screenpack and its own `select.def`.
 - **Safe delete**: characters and stages go to the Recycle Bin, and their `select.def` entries are removed in the same step.
-- **Automatic backups** of `select.def` and `system.def` before every save, which you can restore from inside the app.
+- **Automatic backups** of `select.def`, `system.def` and the engine config before every save. You can restore them from inside the app.
 
 ## Requirements
 
@@ -48,19 +72,107 @@ Double-click **`Build EXE.bat`**. It installs PyInstaller and builds `dist/Ikeme
 
 | Tab | What you can do |
 | --- | --- |
-| **Characters** | Install archives or folders, add to or remove from the select screen, delete, open the folder, search |
-| **Stages** | Install, add to or remove from the stage select, delete (files other stages use are kept), fix broken file paths |
-| **Select Screen** | Edit the roster on the left; preview and resize the grid on the right. **Save Changes** (Ctrl+S) writes `select.def` and the grid. |
+| **Characters** | Install archives or folders, add to or remove from the select screen, find on the select screen, delete, open the folder, search |
+| **Stages** | Install, add to or remove from the stage select, stage properties, delete (files other stages use are kept), fix broken file paths |
+| **Select Screen** | Edit the roster on the left; preview and resize the grid on the right. Right-click any cell or row for more options. |
+| **Arcade Order** | Group characters by arcade or survival order, set the order for many at once, edit max matches |
 
-Preview colours: **purple** = shared slot, **gold** = Random, **red** = character not installed, dashed = empty.
+**Save Changes** (Ctrl+S) writes `select.def` and the grid.
+
+Preview colours: **purple** = shared slot, **gold** = Random, **red** = character not installed, dashed = empty. **H1/H2/H3** marks a hidden character, and a padlock marks a locked cell.
+
+### Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+S | Save changes |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+O | Install archives |
+| Ctrl+M | Launch the game |
+| Ctrl+L | Lock or unlock the selected cell |
+| Ctrl+C / Ctrl+V | Copy or paste slots (roster or preview) |
+| Enter / double-click | Properties |
+| Delete | Remove the selected slot |
 
 ## Notes
 
 - Ikemen GO and MUGEN don't scroll the select grid. Anything past *rows × columns* doesn't show in-game, and the preview tells you when that happens.
+- The screenpack art shows each background layer's first frame, without movement or video. Positions follow the screenpack's values, so treat the background as a close approximation.
 - Empty slots are written as `blank` by default. Any name that isn't a character folder leaves the box empty. You can change the word in **Settings**.
 - If shared-slot characters don't cycle in-game, switch **Settings → Shared-slot syntax**. The app offers to convert your existing shared slots.
-- Screenpacks with their own `select.def` are found through `system.def`, or you can set the path in **Paths…**
+- Locked cells are remembered by the app for each `select.def`. Nothing extra is written into your game files.
 - Backups are stored in `<game folder>/_manager_backups/`.
+
+## Credits
+
+- Made by **OBAOLADE123**.
+- The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
+
+## Changelog
+
+### 1.1.0 — 2026-12-08
+**Added**
+- **Properties editor** for roster entries, with tabs:
+  - *Common*: character, home stage, music, order, survival order, `includestage` (including Ikemen's "selectable but never random"), `hidden`, `exclude`, `ai`.
+  - *Advanced*: versus and victory screens, rounds, time, single, bonus, arcade and ratio paths.
+  - *Music*: final round, low life and victory.
+  - *Slot*: `select`, plus `next` / `previous` for the classic syntax.
+  - *Unlock*: a Lua editor.
+  - *Custom*: any other parameters, plus the line's comment.
+  - MUGEN folders only show the parameters MUGEN reads.
+- **Stage properties** for stage-select entries (music, final/low-life/victory music, order, unlock, custom).
+- **Exclude from grid / Restore** for Ikemen `exclude=1` characters. They no longer take a cell in the preview and are listed as *Excluded*.
+- **Hidden characters** are marked H1, H2 or H3 in the preview. **View → Show Hidden Characters** controls whether you see them as the game does.
+- **Locked cells** (Ctrl+L or right-click):
+  - a locked cell's character stays in place when you insert, remove or move other slots
+  - you can't drag into or out of a locked cell
+  - *Fill empty slots first* skips locked cells
+- **Arcade Order** tab with Arcade and Survival modes, bulk *Set Order of Selected*, and a **Max matches** editor for `[Options]`.
+- **Screenpack art in the preview**: `[SelectBG]` layers (first frame, tiling, front and back layers), the background colour, `cell.bg.spr` and `cell.random.spr`.
+- **Replace…**, **Copy / Paste** slots, **Find on Select Screen**, and cell details in the status bar when you hover.
+- **Launch Game** (Ctrl+M), **Make This Screenpack the Default**, **Open Screenpack (system.def)…** and **Edit Engine Config**.
+- Menu bar (File, Edit, Game, View, Help) and an About box.
+
+**Changed**
+- *Edit…* is now *Properties…*. It also opens with Enter or a double-click. Empty and Random slots can be turned into a character from there.
+- Undo and redo now also cover `[Options]` changes.
+- Editing max matches keeps the original number of values.
+
+### 1.0.0 — 2026-12-07 (first release)
+**Added**
+- Install characters and stages from `.zip` (built in), `.7z`/`.rar` (via 7-Zip, WinRAR or Windows `tar`), `.tar.*` files, or an extracted folder. Archives packed inside archives are opened too.
+- Automatic character/stage detection, with an option to treat everything as characters or as stages.
+- A folder named after the archive is created when the archive has no folder of its own.
+- Install review screen:
+  - include or exclude items, rename the target folder, and choose the `.def`
+  - choose what happens when a folder exists: keep both, replace, merge or skip
+  - add characters at the end of the roster or into empty slots
+  - add stages to the stage select
+  - use a stage that came with a character as its home stage
+- Automatic fixing of stage `spr` / `bgmusic` paths after moving loose stages, plus a **Fix File Paths** button.
+- Correct extraction of Japanese (Shift-JIS) file names, and protection against archives that try to write files outside their folder.
+- `select.def` editor:
+  - reorder with ▲/▼ or drag-and-drop
+  - add characters, empty slots or Random; edit, make empty and remove
+  - undo and redo
+  - a warning when an entry points to a character that isn't installed
+  - comments and untouched lines kept byte-for-byte, in the file's own encoding and line endings
+- Ikemen GO shared slots (**Share One Slot**, **Split Slot**, drag onto a slot), in both `slot = { … }` and `slot { … }` syntax, with auto-detection and an offer to convert existing slots when you change the syntax.
+- Live select-screen preview from `system.def`:
+  - character portraits read from the characters' sprite files (SFF v1 and v2, including the RLE8, RLE5, LZ5 and PNG formats)
+  - P1/P2 portrait and name guides
+  - Ikemen `cell.<col>-<row>.skip` / `.offset` support
+  - overflow and off-screen warnings
+  - drag to swap cells
+- Grid editor for `[Select Info]`:
+  - rows, columns, position, cell size, spacing, portrait offset and scale, empty boxes and wrapping
+  - **+ Row**, **+ Column** and **Rows to Fit Roster**
+  - **Auto-Fit** with screen-area presets
+  - saves only the values you changed and keeps the cursor start cells inside the grid
+- Safe delete of characters and stages (Recycle Bin by default). It removes their `select.def` entries, stage-select entries for stages inside a deleted character's folder, and home-stage references.
+- Automatic backups before every save, plus a **Backups…** window to restore them.
+- Detects Ikemen GO or MUGEN, and finds the active screenpack and its `select.def` from `save/config.ini`, `save/config.json` or `data/mugen.cfg`. **Paths…** lets you override them.
+- Dark interface, a `Run Manager.bat` launcher (drag archives onto it to install), and `Build EXE.bat` for a standalone exe.
 
 ## License
 

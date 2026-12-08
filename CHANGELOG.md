@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to Ikemen GO / MUGEN Roster Manager.
+
+## 1.1.0 — 2026-12-08
+**Added**
+- **Properties editor** for roster entries, with tabs:
+  - *Common*: character, home stage, music, order, survival order, `includestage` (including Ikemen's "selectable but never random"), `hidden`, `exclude`, `ai`.
+  - *Advanced*: versus and victory screens, rounds, time, single, bonus, arcade and ratio paths.
+  - *Music*: final round, low life and victory.
+  - *Slot*: `select`, plus `next` / `previous` for the classic syntax.
+  - *Unlock*: a Lua editor.
+  - *Custom*: any other parameters, plus the line's comment.
+  - MUGEN folders only show the parameters MUGEN reads.
+- **Stage properties** for stage-select entries (music, final/low-life/victory music, order, unlock, custom).
+- **Exclude from grid / Restore** for Ikemen `exclude=1` characters. They no longer take a cell in the preview and are listed as *Excluded*.
+- **Hidden characters** are marked H1, H2 or H3 in the preview. **View → Show Hidden Characters** controls whether you see them as the game does.
+- **Locked cells** (Ctrl+L or right-click):
+  - a locked cell's character stays in place when you insert, remove or move other slots
+  - you can't drag into or out of a locked cell
+  - *Fill empty slots first* skips locked cells
+- **Arcade Order** tab with Arcade and Survival modes, bulk *Set Order of Selected*, and a **Max matches** editor for `[Options]`.
+- **Screenpack art in the preview**: `[SelectBG]` layers (first frame, tiling, front and back layers), the background colour, `cell.bg.spr` and `cell.random.spr`.
+- **Replace…**, **Copy / Paste** slots, **Find on Select Screen**, and cell details in the status bar when you hover.
+- **Launch Game** (Ctrl+M), **Make This Screenpack the Default**, **Open Screenpack (system.def)…** and **Edit Engine Config**.
+- Menu bar (File, Edit, Game, View, Help) and an About box.
+
+**Changed**
+- *Edit…* is now *Properties…*. It also opens with Enter or a double-click. Empty and Random slots can be turned into a character from there.
+- Undo and redo now also cover `[Options]` changes.
+- Editing max matches keeps the original number of values.
+
+## 1.0.0 — 2026-12-07 (first release)
+**Added**
+- Install characters and stages from `.zip` (built in), `.7z`/`.rar` (via 7-Zip, WinRAR or Windows `tar`), `.tar.*` files, or an extracted folder. Archives packed inside archives are opened too.
+- Automatic character/stage detection, with an option to treat everything as characters or as stages.
+- A folder named after the archive is created when the archive has no folder of its own.
+- Install review screen:
+  - include or exclude items, rename the target folder, and choose the `.def`
+  - choose what happens when a folder exists: keep both, replace, merge or skip
+  - add characters at the end of the roster or into empty slots
+  - add stages to the stage select
+  - use a stage that came with a character as its home stage
+- Automatic fixing of stage `spr` / `bgmusic` paths after moving loose stages, plus a **Fix File Paths** button.
+- Correct extraction of Japanese (Shift-JIS) file names, and protection against archives that try to write files outside their folder.
+- `select.def` editor:
+  - reorder with ▲/▼ or drag-and-drop
+  - add characters, empty slots or Random; edit, make empty and remove
+  - undo and redo
+  - a warning when an entry points to a character that isn't installed
+  - comments and untouched lines kept byte-for-byte, in the file's own encoding and line endings
+- Ikemen GO shared slots (**Share One Slot**, **Split Slot**, drag onto a slot), in both `slot = { … }` and `slot { … }` syntax, with auto-detection and an offer to convert existing slots when you change the syntax.
+- Live select-screen preview from `system.def`:
+  - character portraits read from the characters' sprite files (SFF v1 and v2, including the RLE8, RLE5, LZ5 and PNG formats)
+  - P1/P2 portrait and name guides
+  - Ikemen `cell.<col>-<row>.skip` / `.offset` support
+  - overflow and off-screen warnings
+  - drag to swap cells
+- Grid editor for `[Select Info]`:
+  - rows, columns, position, cell size, spacing, portrait offset and scale, empty boxes and wrapping
+  - **+ Row**, **+ Column** and **Rows to Fit Roster**
+  - **Auto-Fit** with screen-area presets
+  - saves only the values you changed and keeps the cursor start cells inside the grid
+- Safe delete of characters and stages (Recycle Bin by default). It removes their `select.def` entries, stage-select entries for stages inside a deleted character's folder, and home-stage references.
+- Automatic backups before every save, plus a **Backups…** window to restore them.
+- Detects Ikemen GO or MUGEN, and finds the active screenpack and its `select.def` from `save/config.ini`, `save/config.json` or `data/mugen.cfg`. **Paths…** lets you override them.
+- Dark interface, a `Run Manager.bat` launcher (drag archives onto it to install), and `Build EXE.bat` for a standalone exe.
