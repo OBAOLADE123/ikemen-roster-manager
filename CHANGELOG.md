@@ -2,6 +2,19 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.3.0 — 2026-12-09
+**Added**
+- **Make Arcade Boss…**, available from the Characters tab, the roster, the preview's right-click menu, the Edit menu and the Arcade Order tab. It:
+  - makes a character the **final boss** (arcade order 10, the last fight) or the **sub-boss** (order 9, the fight before it)
+  - sets the boss stage from your installed stages, or **Random stage**, which leaves the stage empty so the game picks one each run
+  - can set optional boss music
+  - can hide the boss from the select screen in Ikemen GO (`exclude=1`), so it can't be picked but still fights you
+  - updates `arcade.maxmatches` (and optionally `team.maxmatches`) so the boss fight is added after the normal fights
+  - asks whether to replace or share the spot when another character is already that boss
+  - adds the character to `select.def` if it isn't there yet
+- **Remove Boss Status** turns a boss back into a normal opponent, and offers to put a hidden boss back on the grid.
+- The Arcade Order tab labels order 10 as *Final boss* and order 9 as *Sub-boss*.
+
 ## 1.2.0 — 2026-12-08
 **Added**
 - **Zoom and pan in the select screen preview**:

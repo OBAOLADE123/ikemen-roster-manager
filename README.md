@@ -41,6 +41,12 @@ A desktop app for installing, arranging and removing characters and stages in **
 ### Arcade order
 - Characters grouped by arcade or survival order. You can change the order of many characters at once.
 - **Max matches** editor for `arcade`, `team`, `timeattack` and `survival` in `[Options]`.
+- **Make Arcade Boss…**: right-click a character in the Characters tab, the roster or the preview, or use the button in the Arcade Order tab. Then:
+  - choose **Final boss** (the last fight) or **Sub-boss** (the fight before it)
+  - pick the boss stage, or **Random stage**
+  - optionally set boss music and, in Ikemen GO, hide the boss from the select screen
+  - it sets the order and the Arcade (and optionally Team) max matches for you, and asks what to do if someone already holds that boss spot
+  - **Remove Boss Status** turns the character back into a normal opponent
 
 ### Updates
 - **Built-in updater**: checks this GitHub repo when the app starts (at most every 6 hours), and from **Help → Check for Updates…**
@@ -128,6 +134,19 @@ No GitHub Release is needed.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.3.0 — 2026-12-09
+**Added**
+- **Make Arcade Boss…**, available from the Characters tab, the roster, the preview's right-click menu, the Edit menu and the Arcade Order tab. It:
+  - makes a character the **final boss** (arcade order 10, the last fight) or the **sub-boss** (order 9, the fight before it)
+  - sets the boss stage from your installed stages, or **Random stage**, which leaves the stage empty so the game picks one each run
+  - can set optional boss music
+  - can hide the boss from the select screen in Ikemen GO (`exclude=1`), so it can't be picked but still fights you
+  - updates `arcade.maxmatches` (and optionally `team.maxmatches`) so the boss fight is added after the normal fights
+  - asks whether to replace or share the spot when another character is already that boss
+  - adds the character to `select.def` if it isn't there yet
+- **Remove Boss Status** turns a boss back into a normal opponent, and offers to put a hidden boss back on the grid.
+- The Arcade Order tab labels order 10 as *Final boss* and order 9 as *Sub-boss*.
 
 ### 1.2.0 — 2026-12-08
 **Added**

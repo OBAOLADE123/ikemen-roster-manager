@@ -51,7 +51,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -3213,6 +3213,9 @@ class VSelectFeatures:
         em.add_command(label="Properties…", accelerator="Enter", command=self.roster_edit)
         em.add_command(label="Lock / Unlock Cell", accelerator="Ctrl+L", command=self.roster_toggle_lock)
         em.add_command(label="Exclude / Restore (Ikemen)", command=self.roster_toggle_exclude)
+        em.add_separator()
+        em.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        em.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         mb.add_cascade(label="Edit", menu=em)
         gm = tk.Menu(mb, tearoff=0)
         gm.add_command(label="Launch Game", accelerator="Ctrl+M", command=self.launch_game)
@@ -3768,6 +3771,8 @@ class VSelectFeatures:
             self.char_tree.selection_set(iid)
         m = dark_menu(self)
         m.add_command(label="Find on Select Screen", command=self.find_on_select)
+        m.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        m.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         m.add_command(label="Add to Select Screen", command=self.chars_add_to_roster)
         m.add_command(label="Remove from Select Screen", command=self.chars_remove_from_roster)
         m.add_separator()
@@ -3781,6 +3786,8 @@ class VSelectFeatures:
     def _slot_menu(self, ev):
         m = dark_menu(self)
         m.add_command(label="Properties…", command=self.roster_edit)
+        m.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        m.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         m.add_command(label="Replace…", command=self.roster_replace)
         m.add_command(label="Make Empty", command=self.roster_make_blank)
         m.add_command(label="Remove", command=self.roster_remove)
@@ -3845,6 +3852,8 @@ class VSelectFeatures:
                         command=self.fill_order_tree).pack(side="left", padx=(16, 4))
         ttk.Radiobutton(top, text="Survival (ordersurvival=, Ikemen)", value="ordersurvival",
                         variable=self.order_mode, command=self.fill_order_tree).pack(side="left", padx=4)
+        ttk.Button(top, text="Make Arcade Boss…", style="Accent.TButton",
+                   command=self.make_arcade_boss).pack(side="right", padx=(8, 0))
         ttk.Button(top, text="Set Order of Selected", style="Accent.TButton",
                    command=self.set_order_selected).pack(side="right")
         self.order_pick = tk.StringVar(value="2")
@@ -3906,7 +3915,9 @@ class VSelectFeatures:
         n = 0
         for o in sorted(groups):
             pid = f"og{o}"
-            t.insert("", "end", iid=pid, text=f"Order {o}", open=True, tags=("grp",),
+            label = {10: "Order 10 — Final boss", 9: "Order 9 — Sub-boss"}.get(o, f"Order {o}") \
+                if key == "order" else f"Order {o}"
+            t.insert("", "end", iid=pid, text=label, open=True, tags=("grp",),
                      values=(f"{len(groups[o])} character(s)", ""))
             for e in groups[o]:
                 iid = f"oe{n}"
@@ -3917,6 +3928,162 @@ class VSelectFeatures:
             vals = [p.strip() for p in (self.select.option_get(key2) or "").split(",")]
             for c, v in enumerate(row):
                 v.set(vals[c] if c < len(vals) and vals[c] else "0")
+
+    # ---------------------------------------------------------------- arcade boss
+    BOSS_ORDERS = {"final": 10, "sub": 9}
+
+    def _maxmatches(self, key):
+        raw = self.select.option_get(key)
+        if raw is None:
+            return None
+        vals = [p.strip() for p in raw.split(",")]
+        out = []
+        for i in range(10):
+            try:
+                out.append(int(float(vals[i])))
+            except (IndexError, ValueError):
+                out.append(0)
+        return out
+
+    def _group_of(self, entry):
+        for x, g in self.select.all_char_entries():
+            if x is entry:
+                return g
+        return None
+
+    def _boss_target(self):
+        """(entry, group, char_info) for the one character picked in the current tab."""
+        tab = self.nb.index(self.nb.select())
+        bw = self.blank_words()
+        if tab == 3:
+            ents = [self._order_objs[i] for i in self.order_tree.selection() if i in self._order_objs]
+            if len(ents) == 1:
+                return ents[0], self._group_of(ents[0]), self.entry_char(ents[0])
+        elif tab == 0:
+            cis = self.selected_chars()
+            if len(cis) == 1:
+                for e, g in self.select.all_char_entries():
+                    if self.entry_char(e) is cis[0]:
+                        return e, g, cis[0]
+                return None, None, cis[0]
+        else:
+            sel = self.roster_selected()
+            if len(sel) == 1 and isinstance(sel[0][0], Entry) and sel[0][0].kind(bw) == "char":
+                return sel[0][0], sel[0][1], self.entry_char(sel[0][0])
+        return None, None, None
+
+    def make_arcade_boss(self):
+        if not self.require_game() or not self.select:
+            return
+        e, g, ci = self._boss_target()
+        if e is None and ci is None:
+            messagebox.showinfo("Make Arcade Boss", "Select one character first: in the Characters tab, in the "
+                                                    "roster, or in the Arcade Order tab.", parent=self)
+            return
+        name = ci.name if ci else e.token
+        bw = self.blank_words()
+        cur_order = ((e.get_param("order") if e else None) or "1").strip()
+        stage_opts = [("", "Random stage")] + [(st.relpath, f"{st.name}   ({st.relpath})") for st in self.stages]
+        cur_stage = e.stage.strip() if e and e.stage and e.stage.strip().lower() != "random" else ""
+        if cur_stage and stage_token_key(cur_stage) not in {stage_token_key(v) for v, _ in stage_opts}:
+            stage_opts.append((cur_stage, f"{cur_stage}   (not found in stages/)"))
+        elif cur_stage:
+            cur_stage = next(v for v, _ in stage_opts if stage_token_key(v) == stage_token_key(cur_stage))
+        fields = [
+            {"key": "kind", "label": "Boss type", "kind": "choice",
+             "options": [("final", "Final boss  (the last fight)"),
+                         ("sub", "Sub-boss  (the fight right before the final boss)")],
+             "value": "sub" if cur_order == "9" else "final"},
+            {"key": "stage", "label": "Boss stage", "kind": "choice", "options": stage_opts, "value": cur_stage,
+             "help": "Random stage picks a different stage each time you reach the boss."},
+            {"key": "music", "label": "Boss music (optional)", "value": (e.get_param("music") if e else "") or "",
+             "help": "e.g. sound/boss.mp3  (leave empty to use the stage's own music)"},
+        ]
+        if self.game.is_ikemen and g is None:
+            fields.append({"key": "hide", "kind": "check",
+                           "label": "Hide from the select screen (can't be picked, only fights you)",
+                           "value": bool(e and (e.get_param("exclude") or "") == "1")})
+        fields.append({"key": "team", "kind": "check", "label": "Also make it the boss in Team arcade", "value": True})
+        note = (f"Make {name} an arcade boss?\n\nThis sets its arcade order and the Max Matches lines so it's "
+                "fought at the end of Arcade mode, on the stage you pick. The other characters keep their "
+                "normal fights.")
+        if e is None:
+            note += "\n\nIt isn't on the select screen yet, so it will be added."
+        r = FormDialog(self, "Make Arcade Boss", fields, note=note, ok_text="Make Boss").result
+        if not r:
+            return
+        order = self.BOSS_ORDERS[r["kind"]]
+        label = "final boss" if order == 10 else "sub-boss"
+        rivals = [x for x, _ in self.select.all_char_entries()
+                  if x is not e and x.kind(bw) == "char" and (x.get_param("order") or "").strip() == str(order)]
+        replace = True
+        if rivals:
+            who = ", ".join(self.entry_name(x) for x in rivals[:5]) + ("…" if len(rivals) > 5 else "")
+            ans = messagebox.askyesnocancel(
+                "Boss spot taken", f"{who} {'is' if len(rivals) == 1 else 'are'} already the {label}.\n\n"
+                f"Yes — make {name} the only {label} (the others go back to normal fights)\n"
+                f"No — share the spot (the game picks one of them at random each run)", parent=self)
+            if ans is None:
+                return
+            replace = ans
+        self.push_undo()
+        if e is None:
+            e = Entry(token=ci.token)
+            self.select.append(e)
+        e.set_param("order", str(order))
+        e.stage = r["stage"].strip()
+        if r["music"].strip():
+            e.set_param("music", r["music"].strip())
+        else:
+            e.del_param("music")
+        if "hide" in r:
+            if r["hide"]:
+                e.set_param("exclude", "1")
+            else:
+                e.del_param("exclude")
+        e.touch()
+        still_hidden = []
+        if replace:
+            for x in rivals:
+                x.del_param("order")
+                if (x.get_param("exclude") or "") == "1":
+                    still_hidden.append(self.entry_name(x))
+        arcade = self._maxmatches("arcade.maxmatches") or [6, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+        if not any(arcade[:8]):
+            arcade[0] = 6
+        arcade[order - 1] = 1
+        self.select.option_set("arcade.maxmatches", ",".join(map(str, arcade)))
+        if r["team"]:
+            team = self._maxmatches("team.maxmatches") or list(arcade)
+            if not any(team[:8]):
+                team[0] = 4
+            team[order - 1] = 1
+            self.select.option_set("team.maxmatches", ",".join(map(str, team)))
+        self.commit_roster(select_objs=[e])
+        fights = sum(arcade)
+        self.log(f"{name} is now the arcade {label} (order {order}, stage: {e.stage or 'random'}). "
+                 f"Arcade runs are {fights} fights long. Not saved yet — press Save Changes.", "ok")
+        if still_hidden:
+            self.log(f"Note: {', '.join(still_hidden)} is still hidden from the select screen. Use "
+                     "Exclude / Restore if you want it selectable again.", "warn")
+
+    def remove_arcade_boss(self):
+        if not self.select:
+            return
+        e, _g, ci = self._boss_target()
+        if e is None or (e.get_param("order") or "").strip() not in ("9", "10"):
+            messagebox.showinfo("Remove Boss Status", "Select a boss character (arcade order 9 or 10) first.",
+                                parent=self)
+            return
+        back = (e.get_param("exclude") or "") == "1" and messagebox.askyesno(
+            "Remove Boss Status", "This character is hidden from the select screen. Put it back on the grid?",
+            parent=self)
+        self.push_undo()
+        e.del_param("order")
+        if back:
+            e.del_param("exclude")
+        self.commit_roster(select_objs=[e])
+        self.log(f"{ci.name if ci else e.token} is a normal opponent again (not saved yet)")
 
     def set_order_selected(self):
         if not self.select:
