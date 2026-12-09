@@ -45,14 +45,20 @@ A desktop app for installing, arranging and removing characters and stages in **
   - choose **Final boss** (the last fight) or **Sub-boss** (the fight before it)
   - pick the boss stage, or **Random stage**
   - optionally set boss music and, in Ikemen GO, hide the boss from the select screen
-  - it sets the order and the Arcade (and optionally Team) max matches for you, and asks what to do if someone already holds that boss spot
+  - tick the modes the character is boss of: **Arcade**, **Team arcade** and, in Ikemen GO, **Survival**
+  - it sets the order and max matches for you, and asks what to do if someone already holds that boss spot
+- **Make Survival Boss… (Ikemen)**: the same tool with Survival pre-ticked.
+  - Survival is normally endless (`survival.maxmatches = -1`), which never reaches a boss, so you choose how many survival fights come first. Then the boss.
+  - MUGEN's survival mode picks opponents at random, so it can't have a boss.
   - **Remove Boss Status** turns the character back into a normal opponent
 
 ### Updates
 - **Built-in updater**: checks this GitHub repo when the app starts (at most every 6 hours), and from **Help → Check for Updates…**
-- When a newer version is available, it shows what's new and **Update Now** downloads it. Your current version is kept as `ikemen_manager.py.bak`.
+- When a newer version is available, it shows what's new and offers:
+  - **Download & Install**: downloads the repo zip from GitHub, unzips it into the program's folder and restarts. Your previous `ikemen_manager.py` is kept as `ikemen_manager.py.bak`, and files of your own in that folder aren't touched.
+  - **Download ZIP Only…**: downloads and unzips the update into a folder you choose, then opens it.
 - **Skip This Version** stops reminders for that release. Turn off the start-up check in **Settings**.
-- If you run the `.exe` build, the updater opens the GitHub page instead, so you can download the new version or rebuild the exe.
+- If you run the `.exe` build, use **Download ZIP Only…**, then rebuild the exe with `Build EXE.bat`.
 
 ### Game tools
 - **Launch Game** (Ctrl+M).
@@ -134,6 +140,21 @@ No GitHub Release is needed.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.3.1 — 2026-12-09
+**Added**
+- **Survival bosses (Ikemen GO)**: the boss tool now has **Arcade**, **Team arcade** and **Survival** checkboxes, plus a **Make Survival Boss…** menu entry. The Arcade Order tab's button becomes **Make Boss…** and follows the Arcade/Survival switch.
+  - A survival boss uses `ordersurvival`.
+  - Survival's endless setting (`-1`) is replaced by a number of fights you choose, followed by the boss, because the game never moves past an endless order.
+- The updater can now **download and unzip** the update:
+  - **Download & Install** fetches the repo zip, unzips it into the program's folder, keeps a `.bak` of the old script and restarts. If the zip can't be used, it falls back to updating just `ikemen_manager.py`.
+  - **Download ZIP Only…** unzips the update into a folder you choose, which is also the option for the `.exe` build.
+
+**Fixed**
+- The update window's buttons could be pushed out of view by a long changelog. They're now pinned to the bottom, and the changelog scrolls.
+- The changelog in the update window is shown formatted (headings, bullets, bold) instead of as raw Markdown.
+- A parameter added to a line that already had `unlock=` was read by the game as part of the unlock condition. `unlock=` is now always written last on the line.
+- **Remove Boss Status** now also clears a survival boss. When Team max matches doesn't exist yet, it's created from Ikemen's default of 4 normal fights.
 
 ### 1.3.0 — 2026-12-09
 **Added**

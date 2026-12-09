@@ -2,6 +2,21 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.3.1 — 2026-12-09
+**Added**
+- **Survival bosses (Ikemen GO)**: the boss tool now has **Arcade**, **Team arcade** and **Survival** checkboxes, plus a **Make Survival Boss…** menu entry. The Arcade Order tab's button becomes **Make Boss…** and follows the Arcade/Survival switch.
+  - A survival boss uses `ordersurvival`.
+  - Survival's endless setting (`-1`) is replaced by a number of fights you choose, followed by the boss, because the game never moves past an endless order.
+- The updater can now **download and unzip** the update:
+  - **Download & Install** fetches the repo zip, unzips it into the program's folder, keeps a `.bak` of the old script and restarts. If the zip can't be used, it falls back to updating just `ikemen_manager.py`.
+  - **Download ZIP Only…** unzips the update into a folder you choose, which is also the option for the `.exe` build.
+
+**Fixed**
+- The update window's buttons could be pushed out of view by a long changelog. They're now pinned to the bottom, and the changelog scrolls.
+- The changelog in the update window is shown formatted (headings, bullets, bold) instead of as raw Markdown.
+- A parameter added to a line that already had `unlock=` was read by the game as part of the unlock condition. `unlock=` is now always written last on the line.
+- **Remove Boss Status** now also clears a survival boss. When Team max matches doesn't exist yet, it's created from Ikemen's default of 4 normal fights.
+
 ## 1.3.0 — 2026-12-09
 **Added**
 - **Make Arcade Boss…**, available from the Characters tab, the roster, the preview's right-click menu, the Edit menu and the Arcade Order tab. It:

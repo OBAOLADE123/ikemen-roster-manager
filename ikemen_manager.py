@@ -29,6 +29,7 @@ You can also drag archives onto the script / exe to install them.
 from __future__ import annotations
 
 import base64
+import io
 import copy
 import datetime
 import json
@@ -51,12 +52,13 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
 REPO_URL = f"https://github.com/{GITHUB_REPO}"
 RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/"
+ZIP_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip"
 SETTINGS_FILE = Path.home() / ".ikemen_char_stage_manager.json"
 JUNK_NAMES = {"__macosx", ".ds_store", "thumbs.db", "desktop.ini"}
 ARCHIVE_EXTS = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".tbz2", ".txz")
@@ -1024,7 +1026,9 @@ class Entry:
         parts = [self.token]
         if self.stage and not self.stage_section:
             parts.append(self.stage)
-        parts += [f"{k}={v}" for k, v in self.params]
+        # unlock= swallows everything after it (it's Lua that may contain commas), so it always goes last
+        params = sorted(self.params, key=lambda kv: kv[0].lower() == "unlock")
+        parts += [f"{k}={v}" for k, v in params]
         s = self.indent + ", ".join(parts)
         if self.comment:
             s += "   " + self.comment
@@ -2195,6 +2199,64 @@ def running_script():
         return None
 
 
+def download_update_zip() -> bytes:
+    data = http_get(ZIP_URL, timeout=60)
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise RuntimeError("GitHub didn't send a zip file.")
+    return data
+
+
+def _zip_members(data):
+    """Yield (relative_path, ZipInfo) for files in a GitHub branch zip (top folder stripped)."""
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    names = [i.filename for i in zf.infolist() if not i.is_dir()]
+    top = names[0].split("/", 1)[0] + "/" if names and all("/" in n for n in names) else ""
+    for info in zf.infolist():
+        if info.is_dir() or not info.filename.startswith(top):
+            continue
+        rel = safe_rel(info.filename[len(top):])
+        if rel:
+            yield rel, info, zf
+
+
+def install_zip_update(data: bytes, app_dir: Path):
+    """Unzip a downloaded update over the app folder. Returns (updated_files, backup_of_script)."""
+    members = list(_zip_members(data))
+    script = next(((r, i, z) for r, i, z in members if r.lower() == "ikemen_manager.py"), None)
+    if script is None:
+        raise RuntimeError("The downloaded zip has no ikemen_manager.py.")
+    src = script[2].read(script[1])
+    compile(src, "ikemen_manager.py", "exec")
+    if b"def main(" not in src or b"APP_VERSION" not in src:
+        raise RuntimeError("The downloaded ikemen_manager.py is incomplete.")
+    backup = None
+    target = app_dir / "ikemen_manager.py"
+    if target.is_file():
+        backup = target.with_name(target.name + ".bak")
+        shutil.copy2(target, backup)
+    updated = []
+    for rel, info, zf in members:
+        if rel.split("/", 1)[0].lower() in (".git", ".github"):
+            continue
+        dest = app_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".new")
+        tmp.write_bytes(zf.read(info))
+        os.replace(tmp, dest)
+        updated.append(rel)
+    return updated, backup
+
+
+def extract_update_zip(data: bytes, dest_parent: Path, version: str) -> Path:
+    """Unzip a downloaded update into dest_parent/ikemen-roster-manager-<version>/."""
+    dest = dest_parent / f"ikemen-roster-manager-{version}"
+    for rel, info, zf in _zip_members(data):
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(zf.read(info))
+    return dest
+
+
 def install_update(src: bytes, target: Path) -> Path:
     """Replace the running script with src (after checking it), keeping a .bak copy."""
     compile(src, str(target), "exec")
@@ -3144,6 +3206,28 @@ class PropsDialog(tk.Toplevel):
         self.destroy()
 
 
+def render_markdown(txt_widget, text):
+    """Very small Markdown renderer for changelog notes (headings, bullets, **bold**)."""
+    txt_widget.tag_configure("h", font=(UI_FONT, 12, "bold"), foreground=C["accent"], spacing1=6, spacing3=4)
+    txt_widget.tag_configure("b", font=(UI_FONT, 10, "bold"))
+    txt_widget.tag_configure("li", lmargin1=10, lmargin2=24)
+    txt_widget.tag_configure("li2", lmargin1=28, lmargin2=42)
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if re.match(r"^#{1,6}\s", line):
+            txt_widget.insert("end", re.sub(r"^#{1,6}\s*", "", line).replace("**", "") + "\n", "h")
+            continue
+        m = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+        tags = ()
+        if m:
+            tags = ("li2",) if len(m.group(1)) >= 2 else ("li",)
+            line = ("◦ " if tags == ("li2",) else "• ") + m.group(2)
+        line = line.replace("`", "")
+        for k, part in enumerate(re.split(r"\*\*(.+?)\*\*", line)):
+            part = re.sub(r"(?<![\w*])\*(?!\s)(.+?)\*(?![\w*])", r"\1", part)
+            txt_widget.insert("end", part, tags + (("b",) if k % 2 else ()))
+        txt_widget.insert("end", "\n", tags)
+
+
 class UpdateDialog(tk.Toplevel):
     def __init__(self, app, remote, notes, can_install):
         super().__init__(app)
@@ -3152,30 +3236,37 @@ class UpdateDialog(tk.Toplevel):
         self.title("Update available")
         self.configure(bg=C["bg"])
         self.transient(app)
-        self.geometry("620x460")
-        body = ttk.Frame(self, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"Version {remote} is available", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(body, text=f"You have {APP_VERSION}.  What's new:", style="Muted.TLabel").pack(anchor="w",
-                                                                                              pady=(2, 8))
-        txt = tk.Text(body, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word", font=(UI_FONT, 10),
-                      highlightthickness=0, padx=10, pady=8)
-        txt.pack(fill="both", expand=True)
-        txt.insert("1.0", notes or "No changelog was found for this version.")
-        txt.configure(state="disabled")
-        if not can_install:
-            ttk.Label(body, text="You're running the .exe version, so download the new version from GitHub "
-                                 "(or rebuild the exe with Build EXE.bat).", style="Muted.TLabel",
-                      wraplength=580).pack(anchor="w", pady=(8, 0))
-        bar = ttk.Frame(self, padding=(16, 0, 16, 14))
-        bar.pack(fill="x")
+        self.geometry("680x520")
+        self.minsize(520, 360)
+        # buttons first, at the bottom, so they can never be pushed out of the window
+        bar = ttk.Frame(self, padding=(16, 8, 16, 14))
+        bar.pack(side="bottom", fill="x")
         ttk.Button(bar, text="Skip This Version", command=lambda: self._set("skip")).pack(side="left")
         ttk.Button(bar, text="Later", command=lambda: self._set("later")).pack(side="right")
         if can_install:
-            ttk.Button(bar, text="Update Now", style="Accent.TButton",
+            ttk.Button(bar, text="Download && Install", style="Accent.TButton",
                        command=lambda: self._set("update")).pack(side="right", padx=8)
-        ttk.Button(bar, text="Open GitHub Page", command=lambda: self._set("open")).pack(side="right",
-                                                                                        padx=(0, 8 if not can_install else 0))
+        ttk.Button(bar, text="Download ZIP Only…", style="TButton" if can_install else "Accent.TButton",
+                   command=lambda: self._set("zip")).pack(side="right", padx=(0, 0 if can_install else 8))
+        ttk.Button(bar, text="GitHub Page", command=lambda: self._set("open")).pack(side="right", padx=8)
+        body = ttk.Frame(self, padding=(16, 16, 16, 0))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Version {remote} is available", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(body, text=f"You have {APP_VERSION}.  " + (
+            "Download & Install grabs the update from GitHub, unzips it into this program's folder "
+            "(your old version is kept as ikemen_manager.py.bak) and restarts." if can_install else
+            "You're running the .exe, so download the zip, unzip it and rebuild the exe with Build EXE.bat."),
+            style="Muted.TLabel", wraplength=640, justify="left").pack(anchor="w", pady=(2, 8))
+        frame = ttk.Frame(body)
+        frame.pack(fill="both", expand=True)
+        txt = tk.Text(frame, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word", font=(UI_FONT, 10),
+                      highlightthickness=0, padx=12, pady=8, height=12)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        render_markdown(txt, notes or "No changelog was found for this version.")
+        txt.configure(state="disabled")
         self.bind("<Escape>", lambda e: self._set("later"))
         show_modal(self, app)
 
@@ -3215,6 +3306,7 @@ class VSelectFeatures:
         em.add_command(label="Exclude / Restore (Ikemen)", command=self.roster_toggle_exclude)
         em.add_separator()
         em.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        em.add_command(label="Make Survival Boss… (Ikemen)", command=self.make_survival_boss)
         em.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         mb.add_cascade(label="Edit", menu=em)
         gm = tk.Menu(mb, tearoff=0)
@@ -3299,23 +3391,69 @@ class VSelectFeatures:
             self.open_github()
         elif choice == "update":
             self._apply_update(src, remote)
+        elif choice == "zip":
+            self._download_zip_only(remote)
+
+    def _download(self, then):
+        """Download the update zip in the background, then call then(data, error) on the UI thread."""
+        self.status_var.set("Downloading the update from GitHub…")
+        self.busy(True)
+
+        def work():
+            try:
+                data, err = download_update_zip(), None
+            except Exception as e:  # noqa: BLE001
+                data, err = None, e
+            self._ui_queue.put(lambda: (self.busy(False), then(data, err)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _download_zip_only(self, remote):
+        folder = filedialog.askdirectory(parent=self, title="Where should the update be unzipped?",
+                                         initialdir=str(Path.home() / "Downloads"))
+        if not folder:
+            return
+
+        def done(data, err):
+            if err is not None:
+                messagebox.showerror("Download", f"Couldn't download the update:\n{err}", parent=self)
+                return
+            try:
+                dest = extract_update_zip(data, Path(folder), remote)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror("Download", f"Couldn't unzip the update:\n{e}", parent=self)
+                return
+            self.log(f"Downloaded and unzipped version {remote} to {dest}", "ok")
+            self.safe_open(dest)
+        self._download(done)
 
     def _apply_update(self, src, remote):
         target = running_script()
         if target is None:
-            self.open_github()
+            self._download_zip_only(remote)
             return
         if not self.confirm_discard():
             return
-        try:
-            backup = install_update(src, target)
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror("Update", f"The update couldn't be installed:\n{e}", parent=self)
-            return
-        self.log(f"Updated to {remote}. The old version was kept as {backup.name}", "ok")
-        if messagebox.askyesno("Updated", f"Roster Manager was updated to {remote}.\n\nRestart now to use it?",
-                               parent=self):
-            self._restart(target)
+
+        def done(data, err):
+            if err is None:
+                try:
+                    updated, backup = install_zip_update(data, target.parent)
+                except Exception as e:  # noqa: BLE001
+                    err = e
+            if err is not None:
+                self.log(f"Zip update failed ({err}); installing ikemen_manager.py only", "warn")
+                try:
+                    backup = install_update(src, target)
+                    updated = ["ikemen_manager.py"]
+                except Exception as e:  # noqa: BLE001
+                    messagebox.showerror("Update", f"The update couldn't be installed:\n{e}", parent=self)
+                    return
+            self.log(f"Updated to {remote}: {len(updated)} file(s) unzipped into {target.parent}. "
+                     f"Old version kept as {backup.name if backup else 'nothing'}", "ok")
+            if messagebox.askyesno("Updated", f"Roster Manager was updated to {remote}.\n\nRestart now to use it?",
+                                   parent=self):
+                self._restart(target)
+        self._download(done)
 
     def _restart(self, target):
         self.settings.save()
@@ -3772,6 +3910,7 @@ class VSelectFeatures:
         m = dark_menu(self)
         m.add_command(label="Find on Select Screen", command=self.find_on_select)
         m.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        m.add_command(label="Make Survival Boss… (Ikemen)", command=self.make_survival_boss)
         m.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         m.add_command(label="Add to Select Screen", command=self.chars_add_to_roster)
         m.add_command(label="Remove from Select Screen", command=self.chars_remove_from_roster)
@@ -3787,6 +3926,7 @@ class VSelectFeatures:
         m = dark_menu(self)
         m.add_command(label="Properties…", command=self.roster_edit)
         m.add_command(label="Make Arcade Boss…", command=self.make_arcade_boss)
+        m.add_command(label="Make Survival Boss… (Ikemen)", command=self.make_survival_boss)
         m.add_command(label="Remove Boss Status", command=self.remove_arcade_boss)
         m.add_command(label="Replace…", command=self.roster_replace)
         m.add_command(label="Make Empty", command=self.roster_make_blank)
@@ -3852,8 +3992,10 @@ class VSelectFeatures:
                         command=self.fill_order_tree).pack(side="left", padx=(16, 4))
         ttk.Radiobutton(top, text="Survival (ordersurvival=, Ikemen)", value="ordersurvival",
                         variable=self.order_mode, command=self.fill_order_tree).pack(side="left", padx=4)
-        ttk.Button(top, text="Make Arcade Boss…", style="Accent.TButton",
-                   command=self.make_arcade_boss).pack(side="right", padx=(8, 0))
+        ttk.Button(top, text="Make Boss…", style="Accent.TButton",
+                   command=lambda: self.make_arcade_boss(
+                       "survival" if self.order_mode.get() == "ordersurvival" else "arcade")).pack(
+            side="right", padx=(8, 0))
         ttk.Button(top, text="Set Order of Selected", style="Accent.TButton",
                    command=self.set_order_selected).pack(side="right")
         self.order_pick = tk.StringVar(value="2")
@@ -3915,8 +4057,7 @@ class VSelectFeatures:
         n = 0
         for o in sorted(groups):
             pid = f"og{o}"
-            label = {10: "Order 10 — Final boss", 9: "Order 9 — Sub-boss"}.get(o, f"Order {o}") \
-                if key == "order" else f"Order {o}"
+            label = {10: "Order 10 — Final boss", 9: "Order 9 — Sub-boss"}.get(o, f"Order {o}")
             t.insert("", "end", iid=pid, text=label, open=True, tags=("grp",),
                      values=(f"{len(groups[o])} character(s)", ""))
             for e in groups[o]:
@@ -3972,23 +4113,34 @@ class VSelectFeatures:
                 return sel[0][0], sel[0][1], self.entry_char(sel[0][0])
         return None, None, None
 
-    def make_arcade_boss(self):
+    def make_arcade_boss(self, mode="arcade"):
+        """Make the selected character a boss. mode = 'arcade' or 'survival' (just the default ticks)."""
         if not self.require_game() or not self.select:
+            return
+        ik = self.game.is_ikemen
+        if mode == "survival" and not ik:
+            messagebox.showinfo("Survival boss", "Survival bosses need Ikemen GO. MUGEN's survival mode picks "
+                                                 "opponents at random and has no order setting.", parent=self)
             return
         e, g, ci = self._boss_target()
         if e is None and ci is None:
-            messagebox.showinfo("Make Arcade Boss", "Select one character first: in the Characters tab, in the "
-                                                    "roster, or in the Arcade Order tab.", parent=self)
+            messagebox.showinfo("Make Boss", "Select one character first: in the Characters tab, in the "
+                                             "roster, or in the Arcade Order tab.", parent=self)
             return
         name = ci.name if ci else e.token
         bw = self.blank_words()
-        cur_order = ((e.get_param("order") if e else None) or "1").strip()
+        cur_order = ((e.get_param("ordersurvival" if mode == "survival" else "order") if e else None) or "1").strip()
         stage_opts = [("", "Random stage")] + [(st.relpath, f"{st.name}   ({st.relpath})") for st in self.stages]
         cur_stage = e.stage.strip() if e and e.stage and e.stage.strip().lower() != "random" else ""
         if cur_stage and stage_token_key(cur_stage) not in {stage_token_key(v) for v, _ in stage_opts}:
             stage_opts.append((cur_stage, f"{cur_stage}   (not found in stages/)"))
         elif cur_stage:
             cur_stage = next(v for v, _ in stage_opts if stage_token_key(v) == stage_token_key(cur_stage))
+        surv = self._maxmatches("survival.maxmatches") or [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        n_normal = sum(1 for x, _ in self.select.all_char_entries()
+                       if x is not e and x.kind(bw) == "char" and (x.get_param("ordersurvival") or "1").strip() == "1"
+                       and (x.get_param("exclude") or "") != "1")
+        surv_default = surv[0] if surv[0] > 0 else max(1, min(n_normal, 20))
         fields = [
             {"key": "kind", "label": "Boss type", "kind": "choice",
              "options": [("final", "Final boss  (the last fight)"),
@@ -3998,24 +4150,39 @@ class VSelectFeatures:
              "help": "Random stage picks a different stage each time you reach the boss."},
             {"key": "music", "label": "Boss music (optional)", "value": (e.get_param("music") if e else "") or "",
              "help": "e.g. sound/boss.mp3  (leave empty to use the stage's own music)"},
+            {"kind": "info", "label": "Which modes?"},
+            {"key": "arcade", "kind": "check", "label": "Arcade boss", "value": mode == "arcade"},
+            {"key": "team", "kind": "check", "label": "Team arcade boss", "value": mode == "arcade"},
         ]
-        if self.game.is_ikemen and g is None:
-            fields.append({"key": "hide", "kind": "check",
-                           "label": "Hide from the select screen (can't be picked, only fights you)",
-                           "value": bool(e and (e.get_param("exclude") or "") == "1")})
-        fields.append({"key": "team", "kind": "check", "label": "Also make it the boss in Team arcade", "value": True})
-        note = (f"Make {name} an arcade boss?\n\nThis sets its arcade order and the Max Matches lines so it's "
-                "fought at the end of Arcade mode, on the stage you pick. The other characters keep their "
-                "normal fights.")
+        if ik:
+            fields += [
+                {"key": "survival", "kind": "check", "label": "Survival boss (Ikemen GO)", "value": mode == "survival"},
+                {"key": "surv_n", "label": "Survival fights before the boss", "value": surv_default,
+                 "help": "Survival is normally endless and would never reach a boss, so it becomes this many "
+                         f"fights, then the boss. ({n_normal} normal opponents are available.)"},
+            ]
+            if g is None:
+                fields.append({"key": "hide", "kind": "check",
+                               "label": "Hide from the select screen (can't be picked, only fights you)",
+                               "value": bool(e and (e.get_param("exclude") or "") == "1")})
+        note = (f"Make {name} a boss?\n\nThis sets its order and the Max Matches lines so it's fought at the end "
+                "of the modes you tick, on the stage you pick. The other characters keep their normal fights.")
         if e is None:
             note += "\n\nIt isn't on the select screen yet, so it will be added."
-        r = FormDialog(self, "Make Arcade Boss", fields, note=note, ok_text="Make Boss").result
+        r = FormDialog(self, "Make Boss", fields, note=note, ok_text="Make Boss").result
         if not r:
+            return
+        modes = [m for m in ("arcade", "team", "survival") if r.get(m)]
+        if not modes:
+            messagebox.showinfo("Make Boss", "Tick at least one mode.", parent=self)
             return
         order = self.BOSS_ORDERS[r["kind"]]
         label = "final boss" if order == 10 else "sub-boss"
+        keys = (["order"] if (r.get("arcade") or r.get("team")) else []) + (["ordersurvival"] if r.get("survival")
+                                                                            else [])
         rivals = [x for x, _ in self.select.all_char_entries()
-                  if x is not e and x.kind(bw) == "char" and (x.get_param("order") or "").strip() == str(order)]
+                  if x is not e and x.kind(bw) == "char" and any((x.get_param(k) or "").strip() == str(order)
+                                                                  for k in keys)]
         replace = True
         if rivals:
             who = ", ".join(self.entry_name(x) for x in rivals[:5]) + ("…" if len(rivals) > 5 else "")
@@ -4026,11 +4193,19 @@ class VSelectFeatures:
             if ans is None:
                 return
             replace = ans
+        surv_n = 0
+        if r.get("survival"):
+            try:
+                surv_n = max(1, int(float(r.get("surv_n", 0))))
+            except ValueError:
+                messagebox.showerror("Make Boss", "Survival fights before the boss must be a number.", parent=self)
+                return
         self.push_undo()
         if e is None:
             e = Entry(token=ci.token)
             self.select.append(e)
-        e.set_param("order", str(order))
+        for k in keys:
+            e.set_param(k, str(order))
         e.stage = r["stage"].strip()
         if r["music"].strip():
             e.set_param("music", r["music"].strip())
@@ -4045,45 +4220,64 @@ class VSelectFeatures:
         still_hidden = []
         if replace:
             for x in rivals:
-                x.del_param("order")
+                for k in keys:
+                    if (x.get_param(k) or "").strip() == str(order):
+                        x.del_param(k)
                 if (x.get_param("exclude") or "") == "1":
                     still_hidden.append(self.entry_name(x))
-        arcade = self._maxmatches("arcade.maxmatches") or [6, 1, 1, 0, 0, 0, 0, 0, 0, 0]
-        if not any(arcade[:8]):
-            arcade[0] = 6
-        arcade[order - 1] = 1
-        self.select.option_set("arcade.maxmatches", ",".join(map(str, arcade)))
-        if r["team"]:
-            team = self._maxmatches("team.maxmatches") or list(arcade)
-            if not any(team[:8]):
+        parts = []
+        if r.get("arcade"):
+            arcade = self._maxmatches("arcade.maxmatches") or [6, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+            if not any(v > 0 for v in arcade[:8]):
+                arcade[0] = 6
+            arcade[order - 1] = 1
+            self.select.option_set("arcade.maxmatches", ",".join(map(str, arcade)))
+            parts.append(f"Arcade: {sum(v for v in arcade if v > 0)} fights")
+        if r.get("team"):
+            team = self._maxmatches("team.maxmatches") or [4, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+            if not any(v > 0 for v in team[:8]):
                 team[0] = 4
             team[order - 1] = 1
             self.select.option_set("team.maxmatches", ",".join(map(str, team)))
+            parts.append(f"Team: {sum(v for v in team if v > 0)} fights")
+        if r.get("survival"):
+            surv = self._maxmatches("survival.maxmatches") or [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            surv = [v if v >= 0 else 0 for v in surv]
+            surv[0] = surv_n
+            surv[order - 1] = 1
+            self.select.option_set("survival.maxmatches", ",".join(map(str, surv)))
+            parts.append(f"Survival: {sum(surv)} fights")
         self.commit_roster(select_objs=[e])
-        fights = sum(arcade)
-        self.log(f"{name} is now the arcade {label} (order {order}, stage: {e.stage or 'random'}). "
-                 f"Arcade runs are {fights} fights long. Not saved yet — press Save Changes.", "ok")
+        self.log(f"{name} is now the {label} (order {order}, stage: {e.stage or 'random'}). " + "; ".join(parts) +
+                 ". Not saved yet — press Save Changes.", "ok")
         if still_hidden:
             self.log(f"Note: {', '.join(still_hidden)} is still hidden from the select screen. Use "
                      "Exclude / Restore if you want it selectable again.", "warn")
+
+    def make_survival_boss(self):
+        self.make_arcade_boss(mode="survival")
 
     def remove_arcade_boss(self):
         if not self.select:
             return
         e, _g, ci = self._boss_target()
-        if e is None or (e.get_param("order") or "").strip() not in ("9", "10"):
-            messagebox.showinfo("Remove Boss Status", "Select a boss character (arcade order 9 or 10) first.",
-                                parent=self)
+        boss_keys = [k for k in ("order", "ordersurvival") if e is not None and (e.get_param(k) or "").strip() in
+                     ("9", "10")]
+        if not boss_keys:
+            messagebox.showinfo("Remove Boss Status", "Select a boss character (arcade or survival order 9 or 10) "
+                                                      "first.", parent=self)
             return
         back = (e.get_param("exclude") or "") == "1" and messagebox.askyesno(
             "Remove Boss Status", "This character is hidden from the select screen. Put it back on the grid?",
             parent=self)
         self.push_undo()
-        e.del_param("order")
+        for k in boss_keys:
+            e.del_param(k)
         if back:
             e.del_param("exclude")
         self.commit_roster(select_objs=[e])
-        self.log(f"{ci.name if ci else e.token} is a normal opponent again (not saved yet)")
+        self.log(f"{ci.name if ci else e.token} is a normal opponent again (not saved yet). If you no longer have "
+                 "a survival boss, set Survival max matches back to -1 in the Arcade Order tab for endless survival.")
 
     def set_order_selected(self):
         if not self.select:
