@@ -52,6 +52,22 @@ A desktop app for installing, arranging and removing characters and stages in **
   - MUGEN's survival mode picks opponents at random, so it can't have a boss.
   - **Remove Boss Status** turns the character back into a normal opponent
 
+### Screenpacks, lifebars & modules
+- **Install** screenpacks, lifebars and Ikemen GO modules with the same **Install Archive(s)…** button as characters. It detects what's inside automatically.
+  - A screenpack goes to `data/<name>/` and a lifebar to `data/<name>/`. Fonts or files they need from elsewhere in the archive (like a `font/` folder) are copied alongside, so the engine finds them.
+  - Modules go to `external/mods/`.
+  - Characters that come in the same archive are installed into `chars/` as usual.
+- **Mix and match**: give any screenpack any lifebar. **Choose Lifebar…** changes that screenpack's `[Files] fight =` line, with a backup first.
+- **Test Launch** (Ikemen GO) starts the game with a screenpack and lifebar combination using the engine's `-r` / `-fight` options, without changing any files.
+- **Make Default**, **Edit Its Roster** (open that screenpack's own `select.def`), **Open Folder**.
+- **Uninstall** screenpacks and lifebars safely:
+  - the built-in ones in `data/` and the game's default screenpack can't be removed by accident
+  - screenpacks that use a lifebar you remove are switched to another lifebar you pick first
+  - files go to the Recycle Bin by default
+- **Modules (Ikemen GO)**: everything in `external/mods/`, with Enable/Disable and Uninstall.
+  - Disabling uses the engine's own rule: files starting with `-` aren't loaded.
+  - Re-enabling only undoes what the app renamed, so a module's own `-helper.lua` libraries stay as they are.
+
 ### Updates
 - **Built-in updater**: checks this GitHub repo when the app starts (at most every 6 hours), and from **Help → Check for Updates…**
 - When a newer version is available, it shows what's new and offers:
@@ -94,6 +110,7 @@ Double-click **`Build EXE.bat`**. It installs PyInstaller and builds `dist/Ikeme
 | **Characters** | Install archives or folders, add to or remove from the select screen, find on the select screen, delete, open the folder, search |
 | **Stages** | Install, add to or remove from the stage select, stage properties, delete (files other stages use are kept), fix broken file paths |
 | **Select Screen** | Edit the roster on the left; preview and resize the grid on the right. Right-click any cell or row for more options. |
+| **Screenpacks & Lifebars** | Install, mix and match, test-launch, make default and uninstall screenpacks and lifebars; enable, disable and uninstall Ikemen GO modules |
 | **Arcade Order** | Group characters by arcade or survival order, set the order for many at once, edit max matches |
 
 **Save Changes** (Ctrl+S) writes `select.def` and the grid.
@@ -140,6 +157,25 @@ No GitHub Release is needed.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.4.0 — 2026-12-11
+**Added**
+- **Screenpacks & Lifebars tab** with three lists: Screenpacks, Lifebars and Modules (Ikemen GO). Suggested by mondoeggo on Discord.
+- The installer recognises **screenpacks**, **lifebars** and **Ikemen GO modules**, alongside characters and stages:
+  - screenpacks and lifebars go into `data/<name>/` (the folder is named after the archive if it has none)
+  - files they refer to elsewhere in the archive, such as fonts in a separate `font/` folder, are copied in where the engine looks for them
+  - modules go into `external/mods/`
+  - the review screen can make a new screenpack the game's default, or put a new lifebar on the screenpack you have open
+- **Mix and match lifebars**: **Choose Lifebar…** (on a screenpack) and **Use With Screenpack…** (on a lifebar) set the screenpack's `[Files] fight =`, with a backup first. The app warns when their resolutions differ.
+- **Test Launch** (Ikemen GO) uses the engine's `-r` and `-fight` options to try a screenpack/lifebar combination without editing files.
+- **Make Default** and **Edit Its Roster** for any screenpack.
+- **Uninstall** for screenpacks, lifebars and modules (Recycle Bin by default). It refuses to remove the built-in screenpack/lifebar in `data/` and the game's default screenpack. Screenpacks still using a lifebar you remove are switched to a lifebar you choose.
+- **Enable / Disable** for modules, using Ikemen GO's own rule that files starting with `-` aren't loaded. It keeps a record so re-enabling only restores the files the app renamed.
+- **Launch with arguments** under the hood, so later features can start the game in specific setups.
+
+**Changed**
+- The install review screen counts every kind of item it found (characters, stages, screenpacks, lifebars, modules).
+- `fight.def` files are now recognised as lifebars instead of "other".
 
 ### 1.3.1 — 2026-12-09
 **Added**

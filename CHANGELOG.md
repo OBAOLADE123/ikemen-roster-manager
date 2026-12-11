@@ -2,6 +2,25 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.4.0 — 2026-12-11
+**Added**
+- **Screenpacks & Lifebars tab** with three lists: Screenpacks, Lifebars and Modules (Ikemen GO). Suggested by mondoeggo on Discord.
+- The installer recognises **screenpacks**, **lifebars** and **Ikemen GO modules**, alongside characters and stages:
+  - screenpacks and lifebars go into `data/<name>/` (the folder is named after the archive if it has none)
+  - files they refer to elsewhere in the archive, such as fonts in a separate `font/` folder, are copied in where the engine looks for them
+  - modules go into `external/mods/`
+  - the review screen can make a new screenpack the game's default, or put a new lifebar on the screenpack you have open
+- **Mix and match lifebars**: **Choose Lifebar…** (on a screenpack) and **Use With Screenpack…** (on a lifebar) set the screenpack's `[Files] fight =`, with a backup first. The app warns when their resolutions differ.
+- **Test Launch** (Ikemen GO) uses the engine's `-r` and `-fight` options to try a screenpack/lifebar combination without editing files.
+- **Make Default** and **Edit Its Roster** for any screenpack.
+- **Uninstall** for screenpacks, lifebars and modules (Recycle Bin by default). It refuses to remove the built-in screenpack/lifebar in `data/` and the game's default screenpack. Screenpacks still using a lifebar you remove are switched to a lifebar you choose.
+- **Enable / Disable** for modules, using Ikemen GO's own rule that files starting with `-` aren't loaded. It keeps a record so re-enabling only restores the files the app renamed.
+- **Launch with arguments** under the hood, so later features can start the game in specific setups.
+
+**Changed**
+- The install review screen counts every kind of item it found (characters, stages, screenpacks, lifebars, modules).
+- `fight.def` files are now recognised as lifebars instead of "other".
+
 ## 1.3.1 — 2026-12-09
 **Added**
 - **Survival bosses (Ikemen GO)**: the boss tool now has **Arcade**, **Team arcade** and **Survival** checkboxes, plus a **Make Survival Boss…** menu entry. The Arcade Order tab's button becomes **Make Boss…** and follows the Arcade/Survival switch.

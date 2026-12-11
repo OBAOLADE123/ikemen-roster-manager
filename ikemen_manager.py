@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -242,6 +242,8 @@ def classify_def(text: str):
         return "select", ini
     if secs & {"select info", "title info", "vs screen"} or fk & {"select", "fight"}:
         return "screenpack", ini
+    if "files" in secs and secs & {"lifebar", "powerbar", "round", "winicon", "simul lifebar", "combo"}:
+        return "lifebar", ini
     return "other", ini
 
 
@@ -1565,14 +1567,15 @@ def find_engine_exe(game):
     return None
 
 
-def launch_engine(game):
+def launch_engine(game, args=None):
     exe = find_engine_exe(game)
     if not exe:
         raise RuntimeError("Couldn't find Ikemen_GO.exe / mugen.exe in the game folder.")
+    cmd = [str(exe)] + list(args or [])
     if IS_WIN:
-        subprocess.Popen([str(exe)], cwd=str(game.root), creationflags=0x00000008)  # DETACHED_PROCESS
+        subprocess.Popen(cmd, cwd=str(game.root), creationflags=0x00000008)  # DETACHED_PROCESS
     else:
-        subprocess.Popen([str(exe)], cwd=str(game.root), start_new_session=True)
+        subprocess.Popen(cmd, cwd=str(game.root), start_new_session=True)
     return exe
 
 
@@ -1809,7 +1812,14 @@ class InstallItem:
 
     @property
     def label_kind(self):
-        return "Character" if self.kind == "char" else "Stage"
+        return {"char": "Character", "stage": "Stage", "screenpack": "Screenpack", "lifebar": "Lifebar",
+                "module": "Module"}.get(self.kind, self.kind.title())
+
+    @property
+    def base_rel(self):
+        """Where this kind of item is installed, relative to the game folder."""
+        return {"char": "chars", "stage": "stages", "screenpack": "data", "lifebar": "data",
+                "module": "external/mods"}[self.kind]
 
 
 def _resolve_ref(value, def_dir: Path, root: Path, all_files):
@@ -1913,7 +1923,127 @@ def analyze_source(root, stem, mode="auto", source_label=""):
         it.copy_files = sorted(files) if files is not None else None
         it.extra = extra
         stage_items.append(it)
-    return char_items + stage_items
+    return char_items + stage_items + analyze_addons(root, stem, defs, kinds, all_files, char_items + stage_items,
+                                                     source_label)
+
+
+GAME_DIR_NAMES = {"chars", "stages", "sound", "font", "external", "save", "plugins", "data"}
+ADDON_REF_EXTS = {".sff", ".snd", ".fnt", ".def", ".air", ".png", ".ttf", ".otf", ".mp3", ".ogg", ".wav", ".flac",
+                  ".lua", ".zss", ".mp4", ".webm", ".glsl", ".frag", ".vert", ".act", ".pcx", ".cns", ".cmd"}
+
+
+def addon_refs(text):
+    """File references in a screenpack / lifebar / storyboard def."""
+    for i, line in enumerate(text.split("\n")):
+        body, _ = split_comment(line)
+        if "=" not in body:
+            continue
+        k, v = body.split("=", 1)
+        for part in v.split(","):
+            part = unquote(part)
+            if part and len(part) < 260 and Path(part.replace("\\", "/")).suffix.lower() in ADDON_REF_EXTS:
+                yield i, k.strip().lower(), part
+
+
+def _addon_extras(def_paths, item_dir, root, all_files):
+    """Files a screenpack/lifebar refers to that live outside its folder in the archive.
+    Returns [(source_path, relative_destination)] so the engine finds them from the item's folder."""
+    out, seen = [], set()
+    todo = [(p, "", 0) for p in def_paths]   # (def file, its folder inside the installed item, depth)
+    while todo:
+        p, rel_dir, depth = todo.pop()
+        for _, _, v in addon_refs(read_text_best(p)):
+            norm = v.replace("\\", "/").lstrip("/")
+            if ".." in norm.split("/") or re.match(r"^[A-Za-z]:", norm):
+                continue
+            if (p.parent / norm).is_file() and is_within(p.parent / norm, item_dir):
+                src = p.parent / norm
+                child_dir = src.parent.relative_to(item_dir).as_posix() if src.parent != item_dir else ""
+            else:
+                cands = [p.parent / norm, root / norm, root / "data" / norm, root / "font" / norm,
+                         root / "sound" / norm]
+                src = next((c for c in cands if c.is_file()), None)
+                if src is None:
+                    base = norm.rsplit("/", 1)[-1].lower()
+                    src = next((f for f in all_files if f.name.lower() == base), None)
+                if src is None or is_within(src, item_dir):
+                    continue
+                rel = safe_rel(f"{rel_dir}/{norm}" if rel_dir else norm)
+                if not rel:
+                    continue
+                if (src, rel) not in seen:
+                    seen.add((src, rel))
+                    out.append((src, rel))
+                child_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if src.suffix.lower() == ".def" and depth < 2:
+                todo.append((src, child_dir, depth + 1))
+    return out
+
+
+def analyze_addons(root, stem, defs, kinds, all_files, other_items, source_label):
+    items = []
+    claimed = [it.src_dir for it in other_items if it.kind == "char"]
+    # screenpacks: folder holding a system.def-style file
+    sp_dirs = {}
+    for p in defs:
+        if kinds.get(p) == "screenpack" and not p.name.startswith("+"):
+            sp_dirs.setdefault(p.parent, []).append(p)
+    for d, ps in sp_dirs.items():
+        loose = d == root or d.name.lower() == "data"
+        main = next((p for p in ps if p.name.lower() == "system.def"), ps[0])
+        ini = IniDoc(read_text_best(main))
+        it = InstallItem("screenpack", d, [p.name for p in ps], main.name,
+                         unquote(ini.get("info", "name", "")) or (stem if loose else d.name),
+                         stem if loose else sanitize_folder(d.name), loose, source_label)
+        it.extra = _addon_extras(ps, d, root, all_files)
+        it.skip_dirs = [c for c in claimed if is_within(c, d)]
+        if loose:
+            it.skip_dirs += [d / n for n in os.listdir(d) if (d / n).is_dir() and n.lower() in GAME_DIR_NAMES]
+        items.append(it)
+    # lifebars that aren't part of a screenpack folder
+    lb_dirs = {}
+    for p in defs:
+        if kinds.get(p) == "lifebar" and not any(is_within(p, d) for d in sp_dirs):
+            lb_dirs.setdefault(p.parent, []).append(p)
+    for d, ps in lb_dirs.items():
+        loose = d == root or d.name.lower() == "data"
+        main = next((p for p in ps if p.name.lower() == "fight.def"), ps[0])
+        ini = IniDoc(read_text_best(main))
+        it = InstallItem("lifebar", d, [p.name for p in ps], main.name,
+                         unquote(ini.get("info", "name", "")) or (stem if loose else d.name),
+                         stem if loose else sanitize_folder(d.name), loose, source_label)
+        it.extra = _addon_extras(ps, d, root, all_files)
+        it.skip_dirs = [c for c in claimed if is_within(c, d)]
+        if loose:
+            it.skip_dirs += [d / n for n in os.listdir(d) if (d / n).is_dir() and n.lower() in GAME_DIR_NAMES]
+        items.append(it)
+    # Ikemen modules: an external/mods tree, or Lua files with nothing else recognisable
+    mods_dirs = sorted({p.parent for p in all_files if p.parent.name.lower() == "mods"
+                        and p.parent.parent.name.lower() == "external"} |
+                       {d for d in (root / "external" / "mods",) if d.is_dir()}, key=str)
+    if mods_dirs:
+        for md in mods_dirs:
+            for child in sorted(md.iterdir(), key=lambda c: c.name.lower()):
+                if child.name.lower() in JUNK_NAMES:
+                    continue
+                it = InstallItem("module", child if child.is_dir() else md, [child.name], child.name,
+                                 child.stem if child.is_file() else child.name, child.name, False, source_label)
+                it.module_file = child if child.is_file() else None
+                items.append(it)
+    elif not other_items and not items:
+        luas = [p for p in all_files if p.suffix.lower() == ".lua" or p.name.lower() == "+system.def"]
+        if luas:
+            tops = {p.relative_to(root).parts[0] for p in all_files}
+            if len(tops) == 1 and (root / next(iter(tops))).is_dir():
+                src = root / next(iter(tops))
+                name = src.name
+            else:
+                src, name = root, stem
+            it = InstallItem("module", src, [p.name for p in luas], luas[0].name, name, sanitize_folder(name),
+                             src == root, source_label)
+            it.module_file = None
+            items.append(it)
+    return items
 
 
 def unique_target(base_dir: Path, name: str) -> str:
@@ -2038,7 +2168,233 @@ def install_items(game: Game, items, conflict="rename", log=print, trash=None):
             it.registered.append(game.rel(dp))
         log(f"Installed stage '{it.name}' -> stages/{name}")
         done.append(it)
+    for it in [i for i in items if i.include and i.kind in ("screenpack", "lifebar", "module")]:
+        base = game.root / it.base_rel
+        base.mkdir(parents=True, exist_ok=True)
+        if it.kind == "module" and getattr(it, "module_file", None) is not None:
+            name = it.module_file.name
+            dest = base / name
+            if dest.exists() and conflict == "skip":
+                log(f"Skipped module '{name}' (already installed).")
+                continue
+            if dest.exists() and conflict == "rename":
+                name = unique_target(base, Path(name).stem) + it.module_file.suffix
+                dest = base / name
+            shutil.copy2(it.module_file, dest)
+            it.final_target, it.registered = name, [game.rel(dest)]
+            log(f"Installed module '{it.name}' -> {it.base_rel}/{name}")
+            done.append(it)
+            continue
+        name = sanitize_folder(it.target)
+        dest = base / name
+        merge = False
+        if dest.exists():
+            if conflict == "skip":
+                log(f"Skipped {it.label_kind.lower()} '{name}' (folder already exists).")
+                continue
+            if conflict == "rename":
+                name = unique_target(base, name)
+                dest = base / name
+            elif conflict == "overwrite":
+                (trash or (lambda p: shutil.rmtree(p)))(dest)
+            else:
+                merge = True
+        skip = {Path(x).resolve() for x in getattr(it, "skip_dirs", [])}
+
+        def ignore(d, names, skip=skip):
+            out = _ignore_junk(d, names)
+            for n in names:
+                try:
+                    if (Path(d) / n).resolve() in skip:
+                        out.append(n)
+                except OSError:
+                    pass
+            return out
+        shutil.copytree(it.src_dir, dest, ignore=ignore, dirs_exist_ok=merge)
+        for src, rel in getattr(it, "extra", []):
+            out = dest / rel
+            if not out.exists():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, out)
+        it.final_target = name
+        it.registered = [game.rel(dest / d) for d in it.defs if it.kind != "module"] or [game.rel(dest)]
+        extra = f" (+{len(it.extra)} file(s) it needs from elsewhere in the archive)" if getattr(it, "extra", None) \
+            else ""
+        log(f"Installed {it.label_kind.lower()} '{it.name}' -> {it.base_rel}/{name}{extra}")
+        done.append(it)
     return done
+
+
+# ============================================================================
+# Screenpacks, lifebars and modules
+# ============================================================================
+class AddonInfo:
+    def __init__(self, kind, path, ini, game):
+        self.kind = kind
+        self.path = Path(path)
+        self.relpath = game.rel(self.path)
+        self.name = unquote(ini.get("info", "name", "")) or (self.path.parent.name if self.path.parent != game.root / "data"
+                                                             else self.path.stem)
+        self.author = unquote(ini.get("info", "author", ""))
+        lc = numlist(ini.get("info", "localcoord"), 2, [320, 240])
+        self.localcoord = f"{int(lc[0])}×{int(lc[1])}"
+        self.fight_value = unquote(ini.get("files", "fight", "")) if kind == "screenpack" else ""
+
+    @property
+    def key(self):
+        return self.relpath.lower()
+
+
+def _walk_defs(folder: Path, max_depth=3):
+    if not folder.is_dir():
+        return
+    base = len(folder.parts)
+    for dp, dns, fns in os.walk(folder):
+        dns[:] = sorted(d for d in dns if d.lower() not in JUNK_NAMES and not d.startswith("_"))
+        if len(Path(dp).parts) - base >= max_depth:
+            dns[:] = []
+        for fn in sorted(fns, key=str.lower):
+            if fn.lower().endswith(".def") and not fn.startswith("+"):
+                yield Path(dp) / fn
+
+
+def scan_addons(game):
+    """(screenpacks, lifebars) found under data/."""
+    sps, lbs = [], []
+    for p in _walk_defs(game.root / "data"):
+        kind, ini = classify_def(read_text_best(p))
+        if kind == "screenpack":
+            sps.append(AddonInfo("screenpack", p, ini, game))
+        elif kind == "lifebar":
+            lbs.append(AddonInfo("lifebar", p, ini, game))
+    return sps, lbs
+
+
+def resolve_motif_file(game, motif_path, value, default="fight.def"):
+    """Find a file named in a screenpack the way the engines do (screenpack folder, game folder, data/)."""
+    v = (unquote(value) or default).replace("\\", "/")
+    for base in (Path(motif_path).parent, game.root, game.root / "data"):
+        f = find_file_ci(base, v)
+        if f:
+            return f
+    return None
+
+
+def screenpack_lifebar(game, sp):
+    return resolve_motif_file(game, sp.path, sp.fight_value)
+
+
+def ini_set_value(path, section, key, value, game_root=None, keep=30):
+    """Set key=value in [section] of an ini-style file, keeping everything else byte-for-byte."""
+    tf = TextFile(path)
+    sec, start, end, hit = None, None, None, None
+    for i, line in enumerate(tf.lines):
+        body = split_comment(line)[0]
+        m = SECTION_RE.match(body)
+        if m:
+            if sec == section.lower() and end is None:
+                end = i
+            sec = m.group(1).strip().lower()
+            if sec == section.lower() and start is None:
+                start = i
+            continue
+        if sec == section.lower() and hit is None and "=" in body and \
+                body.split("=", 1)[0].strip().lower() == key.lower():
+            hit = i
+    if game_root is not None:
+        make_backup(path, game_root, keep)
+    if hit is not None:
+        m = VAL_RE.match(tf.lines[hit])
+        tf.lines[hit] = (m.group(1) + value + m.group(3)) if m else f"{key} = {value}"
+    elif start is not None:
+        end = end if end is not None else len(tf.lines)
+        ins = end
+        while ins - 1 > start and not split_comment(tf.lines[ins - 1])[0].strip():
+            ins -= 1
+        tf.lines.insert(ins, f"{key} = {value}")
+    else:
+        at = len(tf.lines) - 1 if tf.lines and tf.lines[-1] == "" else len(tf.lines)
+        tf.lines[at:at] = ["", f"[{section}]", f"{key} = {value}"]
+    tf.save()
+
+
+def set_screenpack_lifebar(game, sp_path, fight_path, keep=30):
+    sp_path, fight_path = Path(sp_path), Path(fight_path)
+    value = fight_path.name if fight_path.parent.resolve() == sp_path.parent.resolve() else game.rel(fight_path)
+    ini_set_value(sp_path, "Files", "fight", value, game.root, keep)
+    return value
+
+
+# ---- Ikemen modules (external/mods). The engine skips Lua files whose name starts with "-".
+DISABLED_LIST = ".roster_manager_disabled.json"
+
+
+class ModuleInfo:
+    def __init__(self, path, game):
+        self.path = Path(path)
+        self.name = self.path.name
+        self.relpath = game.rel(self.path)
+        files = module_files(self.path)
+        self.lua = [f for f in files if f.suffix.lower() == ".lua"]
+        self.patches = [f for f in files if f.name.lower() in ("+system.def", "-+system.def")]
+        self.enabled = any(not f.name.startswith("-") for f in self.lua + self.patches)
+        self.kind = "Screenpack patch" if self.patches and not self.lua else ("Lua module" if self.lua else "Files")
+        self.count = len(files)
+
+
+def module_files(path):
+    path = Path(path)
+    if path.is_file():
+        return [path]
+    return [f for f in iter_files(path)]
+
+
+def scan_modules(game):
+    mods = game.root / "external" / "mods"
+    if not mods.is_dir():
+        return []
+    return [ModuleInfo(c, game) for c in sorted(mods.iterdir(), key=lambda c: c.name.lower())
+            if c.name.lower() not in JUNK_NAMES and c.name != DISABLED_LIST]
+
+
+def _disabled_record(game):
+    p = game.root / "external" / "mods" / DISABLED_LIST
+    try:
+        return p, json.loads(p.read_text("utf-8"))
+    except (OSError, ValueError):
+        return p, {}
+
+
+def set_module_enabled(game, mod, enabled):
+    """Disable by adding the engine's '-' prefix to its Lua files / +system.def; enable by undoing it."""
+    rec_path, rec = _disabled_record(game)
+    changed = 0
+    if not enabled:
+        for f in mod.lua + mod.patches:
+            if not f.name.startswith("-"):
+                new = f.with_name("-" + f.name)
+                f.rename(new)
+                rec[game.rel(new)] = f.name
+                changed += 1
+    else:
+        mine = {k: v for k, v in rec.items() if (game.root / k).exists() and is_within(game.root / k, mod.path)
+                or (game.root / k) == mod.path}
+        for k, orig in mine.items():
+            (game.root / k).rename((game.root / k).with_name(orig))
+            rec.pop(k, None)
+            changed += 1
+        if not mine:  # disabled by hand: undo the prefix on the module's own files
+            for f in mod.lua + mod.patches:
+                if f.name.startswith("-") and (mod.path.is_file() or f.name.lower() == "-+system.def"
+                                               or len(mod.lua) == 1):
+                    f.rename(f.with_name(f.name[1:]))
+                    changed += 1
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    if rec:
+        rec_path.write_text(json.dumps(rec, indent=1), "utf-8")
+    elif rec_path.exists():
+        rec_path.unlink()
+    return changed
 
 
 # ============================================================================
@@ -2638,6 +2994,12 @@ class InstallReviewDialog(tk.Toplevel):
         cb2.bind("<<ComboboxSelected>>", lambda e: self.refill())
         ttk.Checkbutton(opts, text="Add new stages to the stage select list ([ExtraStages])",
                         variable=self.add_stages).grid(row=0, column=2, sticky="w", padx=(20, 0))
+        self.sp_default = tk.BooleanVar(value=False)
+        self.lb_use = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Make a new screenpack the game's default",
+                        variable=self.sp_default).grid(row=3, column=2, sticky="w", padx=(20, 0))
+        ttk.Checkbutton(opts, text="Use a new lifebar with the screenpack open in Roster Manager",
+                        variable=self.lb_use).grid(row=4, column=2, sticky="w", padx=(20, 0))
         ttk.Checkbutton(opts, text="Use a stage that came with a character as its home stage",
                         variable=self.home_stage).grid(row=1, column=2, sticky="w", padx=(20, 0))
         if app.select_dirty:
@@ -2668,13 +3030,15 @@ class InstallReviewDialog(tk.Toplevel):
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         game = self.app.game
-        nc = sum(1 for i in self.items if i.kind == "char")
-        ns = len(self.items) - nc
+        counts = {}
+        for i in self.items:
+            counts[i.label_kind] = counts.get(i.label_kind, 0) + 1
         if not self.items:
-            self.summary.configure(text="No characters or stages were found. Try 'Treat everything as characters' "
+            self.summary.configure(text="Nothing installable was found. Try 'Treat everything as characters' "
                                         "or 'Treat everything as stages'.")
         else:
-            self.summary.configure(text=f"Found {nc} character(s) and {ns} stage(s) in {len(self.sources)} source(s)")
+            found = ", ".join(f"{n} {k.lower()}{'s' if n != 1 else ''}" for k, n in counts.items())
+            self.summary.configure(text=f"Found {found} in {len(self.sources)} source(s)")
         conflict = self._conflict_value()
         for n, it in enumerate(self.items):
             tags = () if it.include else ("off",)
@@ -2682,8 +3046,9 @@ class InstallReviewDialog(tk.Toplevel):
                 target = f"inside chars/{it.parent.target}/"
                 status = "stays in character folder"
             else:
-                base = game.chars_dir if it.kind == "char" else game.stages_dir
-                target = f"{'chars' if it.kind == 'char' else 'stages'}/{it.target}/"
+                base = game.root / it.base_rel
+                single = it.kind == "module" and getattr(it, "module_file", None) is not None
+                target = f"{it.base_rel}/{it.target}" + ("" if single else "/")
                 if (base / it.target).exists():
                     status = {"rename": f"exists → {unique_target(base, it.target)}", "overwrite": "exists → replace",
                               "merge": "exists → merge", "skip": "exists → skip"}[conflict]
@@ -2757,7 +3122,8 @@ class InstallReviewDialog(tk.Toplevel):
         if not any(i.include for i in self.items):
             messagebox.showinfo("Install", "Nothing is selected to install.", parent=self)
             return
-        self.result = {"items": self.items, "conflict": self._conflict_value(),
+        self.result = {"sp_default": self.sp_default.get(), "lb_use": self.lb_use.get(),
+                       "items": self.items, "conflict": self._conflict_value(),
                        "placement": {lbl: v for v, lbl in self.PLACEMENT}.get(self.placement.get(), "end"),
                        "add_stages": self.add_stages.get(), "home_stage": self.home_stage.get()}
         self.destroy()
@@ -4070,6 +4436,388 @@ class VSelectFeatures:
             for c, v in enumerate(row):
                 v.set(vals[c] if c < len(vals) and vals[c] else "0")
 
+    # ---------------------------------------------------------------- screenpacks, lifebars, modules
+    def _build_addons_tab(self):
+        f = self.tab_addons
+        self.addon_nb = ttk.Notebook(f)
+        self.addon_nb.pack(fill="both", expand=True)
+        self.sp_list, self.lb_list, self.mod_list = [], [], []
+
+        def section(title, buttons, columns, heads, widths):
+            fr = ttk.Frame(self.addon_nb, padding=8)
+            self.addon_nb.add(fr, text=f"  {title}  ")
+            self._toolbar(fr, buttons)
+            pane = ttk.PanedWindow(fr, orient="horizontal")
+            pane.pack(fill="both", expand=True)
+            left = ttk.Frame(pane)
+            pane.add(left, weight=3)
+            frame, tree = make_tree(left, columns, heads, widths, selectmode="browse")
+            frame.pack(fill="both", expand=True)
+            tree.tag_configure("dim", foreground=C["muted"])
+            tree.tag_configure("star", foreground=C["accent"])
+            right = ttk.Frame(pane, style="Card.TFrame", padding=12)
+            pane.add(right, weight=1)
+            txt = tk.Text(right, bg=C["panel"], fg=C["fg"], relief="flat", wrap="word", font=(UI_FONT, 10), bd=0,
+                          highlightthickness=0, width=40)
+            txt.pack(fill="both", expand=True)
+            txt.tag_configure("k", foreground=C["muted"])
+            txt.tag_configure("h", foreground=C["accent"], font=(UI_FONT, 12, "bold"))
+            txt.configure(state="disabled")
+            return tree, txt
+
+        self.sp_tree, self.sp_text = section("Screenpacks", [
+            ("Install…", self.install_archives, "Accent.TButton"), None,
+            ("Edit Its Roster", self.sp_open_roster), ("Make Default", self.sp_make_default),
+            ("Choose Lifebar…", self.sp_choose_lifebar), ("Test Launch", self.sp_test_launch), None,
+            ("Open Folder", lambda: self._addon_open(self.sp_selected())),
+            ("Uninstall…", self.sp_uninstall, "Danger.TButton"), ("Refresh", self.scan_addons_ui)],
+            ("name", "path", "res", "lifebar", "status"),
+            ("Screenpack", "system.def", "Resolution", "Lifebar used", "Status"), (200, 260, 90, 260, 170))
+        self.lb_tree, self.lb_text = section("Lifebars", [
+            ("Install…", self.install_archives, "Accent.TButton"), None,
+            ("Use With Screenpack…", self.lb_use_with), ("Test Launch", self.lb_test_launch), None,
+            ("Open Folder", lambda: self._addon_open(self.lb_selected())),
+            ("Uninstall…", self.lb_uninstall, "Danger.TButton"), ("Refresh", self.scan_addons_ui)],
+            ("name", "path", "res", "used"), ("Lifebar", "fight.def", "Resolution", "Used by"), (220, 300, 90, 300))
+        self.mod_tree, self.mod_text = section("Modules (Ikemen GO)", [
+            ("Install…", self.install_archives, "Accent.TButton"), None,
+            ("Enable / Disable", self.mod_toggle), None,
+            ("Open Folder", lambda: self._addon_open(self.mod_selected())),
+            ("Uninstall…", self.mod_uninstall, "Danger.TButton"), ("Refresh", self.scan_addons_ui)],
+            ("name", "kind", "status", "files"), ("Module", "Type", "Status", "Files"), (260, 160, 120, 80))
+        self.sp_tree.bind("<<TreeviewSelect>>", lambda e: self._addon_details())
+        self.lb_tree.bind("<<TreeviewSelect>>", lambda e: self._addon_details())
+        self.mod_tree.bind("<<TreeviewSelect>>", lambda e: self._addon_details())
+        self.sp_tree.bind("<Double-1>", lambda e: self.sp_choose_lifebar())
+        self.lb_tree.bind("<Double-1>", lambda e: self.lb_use_with())
+        self.mod_tree.bind("<Double-1>", lambda e: self.mod_toggle())
+        ttk.Label(f, text="Screenpacks and lifebars live in data/, modules in external/mods/. Changing a lifebar "
+                          "edits the screenpack's [Files] fight= line (backed up first). Test Launch tries a "
+                          "combination without changing any files (Ikemen GO).", style="Muted.TLabel",
+                  wraplength=1200, justify="left").pack(anchor="w", pady=(6, 0))
+
+    def scan_addons_ui(self):
+        if not getattr(self, "sp_tree", None):
+            return
+        keep = {}
+        for t, lst in ((self.sp_tree, self.sp_list), (self.lb_tree, self.lb_list), (self.mod_tree, self.mod_list)):
+            sel = t.selection()
+            if sel:
+                try:
+                    keep[id(t)] = lst[int(sel[0][2:])].relpath.lower()
+                except (IndexError, ValueError):
+                    pass
+            t.delete(*t.get_children())
+        if not self.game:
+            return
+        self.sp_list, self.lb_list = scan_addons(self.game)
+        self.mod_list = scan_modules(self.game) if self.game.is_ikemen else []
+        default = (current_default_motif(self.game) or "data/system.def").replace("\\", "/").lower()
+        open_now = self.game.rel(self.game.system_def).lower()
+        users = {}
+        for i, sp in enumerate(self.sp_list):
+            lb = screenpack_lifebar(self.game, sp)
+            sp.lifebar = lb
+            if lb:
+                users.setdefault(self.game.rel(lb).lower(), []).append(sp)
+            lb_name = "— not found! —"
+            if lb:
+                info = next((x for x in self.lb_list if x.path.resolve() == lb.resolve()), None)
+                lb_name = f"{info.name}  ({self.game.rel(lb)})" if info else self.game.rel(lb)
+            status = []
+            if sp.key == default:
+                status.append("★ Default")
+            if sp.key == open_now:
+                status.append("open here")
+            self.sp_tree.insert("", "end", iid=f"sp{i}", values=(sp.name, sp.relpath, sp.localcoord, lb_name,
+                                                                 ", ".join(status)),
+                                tags=("star",) if sp.key == default else ())
+        for i, lb in enumerate(self.lb_list):
+            u = users.get(lb.key, [])
+            self.lb_tree.insert("", "end", iid=f"lb{i}", values=(
+                lb.name, lb.relpath, lb.localcoord, ", ".join(x.name for x in u) if u else "—"),
+                tags=() if u else ("dim",))
+        for i, m in enumerate(self.mod_list):
+            self.mod_tree.insert("", "end", iid=f"md{i}", values=(
+                m.name, m.kind, "Enabled" if m.enabled else "Disabled", m.count), tags=() if m.enabled else ("dim",))
+        for t, lst, pre in ((self.sp_tree, self.sp_list, "sp"), (self.lb_tree, self.lb_list, "lb"),
+                            (self.mod_tree, self.mod_list, "md")):
+            want = keep.get(id(t))
+            if want is None:
+                continue
+            for i, x in enumerate(lst):
+                rel = x.relpath.lower()
+                if rel == want or (pre == "md" and rel.replace("/-", "/") == want.replace("/-", "/")):
+                    t.selection_set(f"{pre}{i}")
+                    t.see(f"{pre}{i}")
+                    break
+
+    def sp_selected(self):
+        sel = self.sp_tree.selection()
+        return self.sp_list[int(sel[0][2:])] if sel else None
+
+    def lb_selected(self):
+        sel = self.lb_tree.selection()
+        return self.lb_list[int(sel[0][2:])] if sel else None
+
+    def mod_selected(self):
+        sel = self.mod_tree.selection()
+        return self.mod_list[int(sel[0][2:])] if sel else None
+
+    def _need(self, item, what):
+        if item is None:
+            messagebox.showinfo(what, f"Select a {what.lower()} in the list first.", parent=self)
+        return item
+
+    def _addon_open(self, item):
+        if item is not None:
+            self.safe_open(item.path.parent if item.path.is_file() and not isinstance(item, ModuleInfo)
+                           else (item.path if item.path.is_dir() else item.path.parent))
+
+    def _addon_details(self):
+        tab = self.addon_nb.index(self.addon_nb.select())
+        item = (self.sp_selected, self.lb_selected, self.mod_selected)[tab]()
+        txt = (self.sp_text, self.lb_text, self.mod_text)[tab]
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+        if item is not None:
+            txt.insert("end", item.name + "\n", "h")
+            if isinstance(item, ModuleInfo):
+                rows = [("Path", item.relpath), ("Type", item.kind), ("Status", "Enabled" if item.enabled else
+                                                                      "Disabled (files start with '-')"),
+                        ("Lua files", ", ".join(f.name for f in item.lua[:12]) or "—"),
+                        ("Screenpack patches", ", ".join(f.name for f in item.patches) or "—")]
+            else:
+                rows = [("File", item.relpath), ("Author", item.author or "—"), ("Resolution", item.localcoord)]
+                if item.kind == "screenpack":
+                    roster = self.game.motif_file(unquote(IniDoc(read_text_best(item.path)).get(
+                        "files", "select", "select.def")) or "select.def", item.path)
+                    rows += [("Lifebar", self.game.rel(item.lifebar) if getattr(item, "lifebar", None) else
+                              f"not found ({item.fight_value or 'fight.def'})"),
+                             ("Roster", self.game.rel(roster))]
+            for k, v in rows:
+                txt.insert("end", f"\n{k}\n", "k")
+                txt.insert("end", f"{v}\n")
+        txt.configure(state="disabled")
+
+    # screenpack actions
+    def sp_open_roster(self):
+        sp = self._need(self.sp_selected(), "Screenpack")
+        if sp is None or not self.confirm_discard():
+            return
+        ini = IniDoc(read_text_best(sp.path))
+        sel = self.game.motif_file(unquote(ini.get("files", "select", "select.def")) or "select.def", sp.path)
+        ov = self.settings.game_overrides(self.game.root)
+        ov.update(engine=self.game.engine, system=str(sp.path), select=str(sel))
+        self.settings.save()
+        self.open_game(self.game.root, ask=False)
+        self.nb.select(self.tab_select)
+
+    def sp_make_default(self):
+        sp = self._need(self.sp_selected(), "Screenpack")
+        if sp is None:
+            return
+        try:
+            cfg = set_default_motif(self.game, sp.path, self.settings.get("max_backups", 30))
+            self.log(f"'{sp.name}' is now the default screenpack ({self.game.rel(cfg)} updated, backup made)", "ok")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Make default", str(e), parent=self)
+        self.scan_addons_ui()
+
+    def _pick_lifebar(self, title, note, current=None):
+        if not self.lb_list:
+            messagebox.showinfo(title, "No lifebars were found in data/. Install one first.", parent=self)
+            return None
+        opts = [(str(i), f"{lb.name}   ({lb.relpath}, {lb.localcoord})") for i, lb in enumerate(self.lb_list)]
+        cur = next((str(i) for i, lb in enumerate(self.lb_list) if current and lb.path.resolve() == current.resolve()),
+                   "0")
+        r = FormDialog(self, title, [{"key": "lb", "label": "Lifebar", "kind": "choice", "options": opts,
+                                      "value": cur}], note=note).result
+        return self.lb_list[int(r["lb"])] if r else None
+
+    def sp_choose_lifebar(self):
+        sp = self._need(self.sp_selected(), "Screenpack")
+        if sp is None:
+            return
+        lb = self._pick_lifebar("Choose lifebar", f"Which lifebar should '{sp.name}' use?\n\nThis changes "
+                                                  f"[Files] fight= in {sp.relpath} (a backup is made first).",
+                                getattr(sp, "lifebar", None))
+        if lb is None:
+            return
+        if lb.localcoord != sp.localcoord:
+            self.log(f"Note: the lifebar is {lb.localcoord} and the screenpack is {sp.localcoord}. Ikemen GO scales "
+                     "them separately; in MUGEN 1.1 a mismatch can look off.", "warn")
+        val = set_screenpack_lifebar(self.game, sp.path, lb.path, self.settings.get("max_backups", 30))
+        self.log(f"'{sp.name}' now uses the '{lb.name}' lifebar (fight = {val})", "ok")
+        if sp.path.resolve() == self.game.system_def.resolve():
+            self.reload_layout()
+        self.scan_addons_ui()
+
+    def _test_launch(self, sp_path, lb_path):
+        if not self.game.is_ikemen:
+            messagebox.showinfo("Test Launch", "Test Launch uses Ikemen GO's -r and -fight options. In MUGEN, set "
+                                               "the lifebar with Choose Lifebar and launch normally.", parent=self)
+            return
+        args = []
+        if sp_path:
+            args += ["-r", self.game.rel(sp_path)]
+        if lb_path:
+            args += ["-fight", self.game.rel(lb_path)]
+        try:
+            launch_engine(self.game, args)
+            self.log("Test launch: " + " ".join(args) + "  (no files were changed)", "ok")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Test Launch", str(e), parent=self)
+
+    def sp_test_launch(self):
+        sp = self._need(self.sp_selected(), "Screenpack")
+        if sp is not None:
+            self._test_launch(sp.path, None)
+
+    def lb_test_launch(self):
+        lb = self._need(self.lb_selected(), "Lifebar")
+        if lb is not None:
+            self._test_launch(self.game.system_def if self.game.system_def.is_file() else None, lb.path)
+
+    def lb_use_with(self):
+        lb = self._need(self.lb_selected(), "Lifebar")
+        if lb is None or not self.sp_list:
+            return
+        opts = [(str(i), f"{sp.name}   ({sp.relpath})") for i, sp in enumerate(self.sp_list)]
+        cur = next((str(i) for i, sp in enumerate(self.sp_list)
+                    if sp.path.resolve() == self.game.system_def.resolve()), "0")
+        r = FormDialog(self, "Use lifebar", [{"key": "sp", "label": "Screenpack", "kind": "choice", "options": opts,
+                                              "value": cur}],
+                       note=f"Use the '{lb.name}' lifebar with which screenpack?").result
+        if not r:
+            return
+        sp = self.sp_list[int(r["sp"])]
+        self.sp_tree.selection_set(f"sp{int(r['sp'])}")
+        val = set_screenpack_lifebar(self.game, sp.path, lb.path, self.settings.get("max_backups", 30))
+        self.log(f"'{sp.name}' now uses the '{lb.name}' lifebar (fight = {val})", "ok")
+        self.scan_addons_ui()
+
+    def sp_uninstall(self):
+        sp = self._need(self.sp_selected(), "Screenpack")
+        if sp is None:
+            return
+        folder = sp.path.parent
+        data = self.game.root / "data"
+        if folder.resolve() == data.resolve() or not is_within(folder, data):
+            messagebox.showinfo("Uninstall", "This is the game's built-in screenpack (directly in data/), so it "
+                                             "can't be uninstalled.", parent=self)
+            return
+        default = (current_default_motif(self.game) or "").replace("\\", "/").strip("/").lower()
+        if default and default.startswith(self.game.rel(folder).lower().rstrip("/") + "/"):
+            messagebox.showwarning("Uninstall", f"'{sp.name}' is the game's default screenpack. Make another "
+                                                "screenpack the default first, or the game won't start.", parent=self)
+            return
+        others = [x for x in self.sp_list if x is not sp and is_within(x.path, folder)]
+        borrowed = [x for x in self.sp_list if not is_within(x.path, folder) and getattr(x, "lifebar", None)
+                    and is_within(x.lifebar, folder)]
+        note = f"Uninstall '{sp.name}'?\n\nThe whole folder {self.game.rel(folder)}/ is removed"
+        if others:
+            note += f", including {len(others)} other screenpack file(s) inside it"
+        note += "."
+        if borrowed:
+            note += ("\n\n⚠ " + ", ".join(x.name for x in borrowed) + " use the lifebar inside this folder. "
+                     "Switch them to another lifebar first.")
+        r = FormDialog(self, "Uninstall screenpack", [
+            {"key": "mode", "label": "How", "kind": "choice",
+             "options": [("trash", "Send to the Recycle Bin (can be restored)"), ("permanent", "Delete permanently")],
+             "value": self.settings.get("delete_mode", "trash")}], note=note, ok_text="Uninstall", danger=True).result
+        if not r:
+            return
+        was_open = is_within(self.game.system_def, folder)
+        if was_open and not self.confirm_discard():
+            return
+        try:
+            self.log(f"Uninstalled {self.game.rel(folder)}/ — {delete_path(folder, r['mode'], self.game.root)}", "ok")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Uninstall", str(e), parent=self)
+            return
+        if was_open:
+            self.settings.game_overrides(self.game.root).clear()
+            self.settings.save()
+            self.select_dirty = self.layout_dirty = False
+            self.open_game(self.game.root, ask=False)
+        self.scan_addons_ui()
+
+    def lb_uninstall(self):
+        lb = self._need(self.lb_selected(), "Lifebar")
+        if lb is None:
+            return
+        folder = lb.path.parent
+        data = self.game.root / "data"
+        if folder.resolve() == data.resolve() or not is_within(folder, data):
+            messagebox.showinfo("Uninstall", "This is the game's built-in lifebar (directly in data/), so it can't "
+                                             "be uninstalled.", parent=self)
+            return
+        owner = next((sp for sp in self.sp_list if is_within(sp.path, folder)), None)
+        if owner:
+            messagebox.showinfo("Uninstall", f"This lifebar is part of the '{owner.name}' screenpack folder. "
+                                             "Uninstall the screenpack instead.", parent=self)
+            return
+        users = [sp for sp in self.sp_list if getattr(sp, "lifebar", None) and is_within(sp.lifebar, folder)]
+        others = [x for x in self.lb_list if not is_within(x.path, folder)]
+        fields = [{"key": "mode", "label": "How", "kind": "choice",
+                   "options": [("trash", "Send to the Recycle Bin (can be restored)"),
+                               ("permanent", "Delete permanently")], "value": self.settings.get("delete_mode", "trash")}]
+        note = f"Uninstall the '{lb.name}' lifebar? The folder {self.game.rel(folder)}/ is removed."
+        if users:
+            if not others:
+                messagebox.showwarning("Uninstall", "Screenpacks still use this lifebar and there's no other lifebar "
+                                                    "to switch them to.", parent=self)
+                return
+            note += ("\n\nThese screenpacks use it and will be switched to the lifebar you pick: " +
+                     ", ".join(sp.name for sp in users))
+            fields.insert(0, {"key": "rep", "label": "Switch them to", "kind": "choice",
+                              "options": [(str(i), f"{x.name}  ({x.relpath})") for i, x in enumerate(others)],
+                              "value": "0"})
+        r = FormDialog(self, "Uninstall lifebar", fields, note=note, ok_text="Uninstall", danger=True).result
+        if not r:
+            return
+        if users:
+            rep = others[int(r["rep"])]
+            for sp in users:
+                set_screenpack_lifebar(self.game, sp.path, rep.path, self.settings.get("max_backups", 30))
+                self.log(f"'{sp.name}' now uses the '{rep.name}' lifebar", "ok")
+        try:
+            self.log(f"Uninstalled {self.game.rel(folder)}/ — {delete_path(folder, r['mode'], self.game.root)}", "ok")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Uninstall", str(e), parent=self)
+        self.scan_addons_ui()
+
+    def mod_toggle(self):
+        m = self._need(self.mod_selected(), "Module")
+        if m is None:
+            return
+        try:
+            n = set_module_enabled(self.game, m, not m.enabled)
+        except OSError as e:
+            messagebox.showerror("Module", str(e), parent=self)
+            return
+        self.log(f"{'Disabled' if m.enabled else 'Enabled'} module '{m.name}' ({n} file(s) renamed). "
+                 "Restart the game to apply.", "ok")
+        self.scan_addons_ui()
+
+    def mod_uninstall(self):
+        m = self._need(self.mod_selected(), "Module")
+        if m is None:
+            return
+        r = FormDialog(self, "Uninstall module", [
+            {"key": "mode", "label": "How", "kind": "choice",
+             "options": [("trash", "Send to the Recycle Bin (can be restored)"), ("permanent", "Delete permanently")],
+             "value": self.settings.get("delete_mode", "trash")}],
+            note=f"Uninstall the module '{m.name}' ({m.relpath})?", ok_text="Uninstall", danger=True).result
+        if not r:
+            return
+        try:
+            self.log(f"Uninstalled {m.relpath} — {delete_path(m.path, r['mode'], self.game.root)}", "ok")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Uninstall", str(e), parent=self)
+        self.scan_addons_ui()
+
     # ---------------------------------------------------------------- arcade boss
     BOSS_ORDERS = {"final": 10, "sub": 9}
 
@@ -4866,6 +5614,7 @@ class App(VSelectFeatures, tk.Tk):
         self.nb.add(self.tab_chars, text="  Characters  ")
         self.nb.add(self.tab_stages, text="  Stages  ")
         self.nb.add(self.tab_select, text="  Select Screen  ")
+        self.tab_addons = ttk.Frame(self.nb, padding=10)
         self.tab_order = ttk.Frame(self.nb, padding=10)
         self.nb.add(self.tab_order, text="  Arcade Order  ")
         outer.add(self.nb, weight=5)
@@ -4892,6 +5641,8 @@ class App(VSelectFeatures, tk.Tk):
         self._build_stages_tab()
         self._build_select_tab()
         self._build_order_tab()
+        self.nb.add(self.tab_addons, text="  Screenpacks & Lifebars  ")
+        self._build_addons_tab()
         self._build_menu()
 
     def _toolbar(self, parent, buttons):
@@ -5254,6 +6005,7 @@ class App(VSelectFeatures, tk.Tk):
         self._photo_cache.clear()
         self.detect_slot_style()
         self.rescan()
+        self.scan_addons_ui()
         self.load_layout()
         self.update_header()
         self.rebuild_roster()
@@ -5311,6 +6063,7 @@ class App(VSelectFeatures, tk.Tk):
 
     def refresh_all(self):
         self.rescan()
+        self.scan_addons_ui()
         self.rebuild_roster()
         self.fill_order_tree()
         self.schedule_preview()
@@ -5899,7 +6652,31 @@ class App(VSelectFeatures, tk.Tk):
                 self.save_select()
         self.commit_roster(dirty=self.select_dirty)
         nc = sum(1 for i in done if i.kind == "char")
-        ns = len(done) - nc
+        ns = sum(1 for i in done if i.kind == "stage")
+        addons = [i for i in done if i.kind in ("screenpack", "lifebar", "module")]
+        self.scan_addons_ui()
+        sps = [i for i in addons if i.kind == "screenpack"]
+        lbs = [i for i in addons if i.kind == "lifebar"]
+        if sps and res.get("sp_default"):
+            try:
+                set_default_motif(self.game, self.game.root / sps[0].registered[0], self.settings.get("max_backups", 30))
+                self.log(f"'{sps[0].name}' is now the game's default screenpack", "ok")
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Couldn't make it the default screenpack: {e}", "err")
+        if lbs and res.get("lb_use") and self.game.system_def.is_file():
+            try:
+                set_screenpack_lifebar(self.game, self.game.system_def, self.game.root / lbs[0].registered[0],
+                                       self.settings.get("max_backups", 30))
+                self.log(f"The open screenpack now uses the '{lbs[0].name}' lifebar", "ok")
+            except Exception as e:  # noqa: BLE001
+                self.log(f"Couldn't switch lifebar: {e}", "err")
+        if addons and not (nc or ns):
+            self.log(f"Install finished: {', '.join(f'{i.label_kind} {i.name}' for i in addons)}", "ok")
+            self.nb.select(self.tab_addons)
+            messagebox.showinfo("Installed", "Installed:\n" + "\n".join(
+                f"  • {i.label_kind}: {i.name}  →  {i.registered[0] if i.registered else ''}" for i in addons) +
+                "\n\nManage them in the Screenpacks & Lifebars tab.", parent=self)
+            return
         self.log(f"Install finished: {nc} character(s), {ns} stage(s). Added {added_c} to the select screen and "
                  f"{added_s} to the stage list.", "ok")
         if done:
