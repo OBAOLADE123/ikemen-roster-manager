@@ -2,6 +2,25 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.4.1 — 2026-12-11
+**Fixed** (GitHub issue #1, reported by LuigiMario79)
+- The select-screen preview now uses `cell.bg.scale`, so cell boxes are drawn at their real size instead of too big or too small. `cell.random.scale` is used for the Random icon too.
+- **Per-cell overrides** (`cell.<column>-<row>.<setting>`) are now read, including wildcards such as `cell.*-0` (a whole row), `cell.3-*` (a whole column) and `cell.*-*`. Like the engine, the most specific match wins: exact cell, then column, then row, then `*-*`. Supported settings:
+  - `offset`, `spacing` and `scale`
+  - `facing`, `angle`, `xangle` and `yangle`
+  - `projection` (`orthographic`, `perspective`, `perspective2`) and `focallength`
+  - `skip`
+- **Tilted and perspective cells** are drawn the way Ikemen GO draws them: the cell box, portrait and Random icon are rotated and projected onto their real shape. Tilted-floor grids like the default IKEMEN screenpack's now look right.
+- Portraits are sized like in the engine: `portrait.scale` × the character's `portraitscale` × the screenpack's width ÷ the character's width (320 when not set). HD screenpacks no longer show portraits at the wrong size.
+- Skipped cells follow the engine's rules:
+  - a skip on an exact cell (`cell.2-0.skip = 1`) gets an automatic empty slot, so characters move past it
+  - a skip on a whole row or column hides those cells, but they still use up roster entries
+- **Zoom to Grid** frames the cells as they are actually drawn.
+
+**Changed**
+- **Fit portraits to cells** is now off by default (it's switched off once when you update) so the preview shows real portrait sizes. Turn it back on under the preview options if you prefer.
+- The preview caption says how many per-cell override groups the screenpack uses.
+
 ## 1.4.0 — 2026-12-11
 **Added**
 - **Screenpacks & Lifebars tab** with three lists: Screenpacks, Lifebars and Modules (Ikemen GO). Suggested by mondoeggo on Discord.

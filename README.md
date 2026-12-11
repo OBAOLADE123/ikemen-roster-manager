@@ -33,6 +33,7 @@ A desktop app for installing, arranging and removing characters and stages in **
 
 ### Select screen preview (`system.def`)
 - Drawn from your screenpack: the select background, the cell box sprite, the Random icon and every character's portrait.
+- Follows the screenpack's scales and per-cell overrides (`cell.<col>-<row>.*`, wildcards included): offsets, spacing, scale, rotation, perspective projection and skips. Tilted or perspective grids look the same as in Ikemen GO.
 - Shows the P1/P2 portrait and name positions, and warns about overflowing slots or a grid that goes off-screen.
 - Edit rows, columns, cell size, spacing and position, or let **Auto-Fit** find the largest cells that fit a screen area you choose.
 - **Zoom and pan**: use the mouse wheel, the − / + buttons or Ctrl +/−. **Zoom to Grid** fills the view with your grid and **Fit Screen** shows the whole screen. Drag empty space, or middle-drag, to pan.
@@ -157,6 +158,25 @@ No GitHub Release is needed.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.4.1 — 2026-12-11
+**Fixed** (GitHub issue #1, reported by LuigiMario79)
+- The select-screen preview now uses `cell.bg.scale`, so cell boxes are drawn at their real size instead of too big or too small. `cell.random.scale` is used for the Random icon too.
+- **Per-cell overrides** (`cell.<column>-<row>.<setting>`) are now read, including wildcards such as `cell.*-0` (a whole row), `cell.3-*` (a whole column) and `cell.*-*`. Like the engine, the most specific match wins: exact cell, then column, then row, then `*-*`. Supported settings:
+  - `offset`, `spacing` and `scale`
+  - `facing`, `angle`, `xangle` and `yangle`
+  - `projection` (`orthographic`, `perspective`, `perspective2`) and `focallength`
+  - `skip`
+- **Tilted and perspective cells** are drawn the way Ikemen GO draws them: the cell box, portrait and Random icon are rotated and projected onto their real shape. Tilted-floor grids like the default IKEMEN screenpack's now look right.
+- Portraits are sized like in the engine: `portrait.scale` × the character's `portraitscale` × the screenpack's width ÷ the character's width (320 when not set). HD screenpacks no longer show portraits at the wrong size.
+- Skipped cells follow the engine's rules:
+  - a skip on an exact cell (`cell.2-0.skip = 1`) gets an automatic empty slot, so characters move past it
+  - a skip on a whole row or column hides those cells, but they still use up roster entries
+- **Zoom to Grid** frames the cells as they are actually drawn.
+
+**Changed**
+- **Fit portraits to cells** is now off by default (it's switched off once when you update) so the preview shows real portrait sizes. Turn it back on under the preview options if you prefer.
+- The preview caption says how many per-cell override groups the screenpack uses.
 
 ### 1.4.0 — 2026-12-11
 **Added**

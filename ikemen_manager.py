@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -77,7 +77,7 @@ DEFAULT_SETTINGS = {
     "add_position": "end",       # end | first_blank
     "keep_blank_on_remove": False,
     "show_portraits": True,
-    "fit_portraits": True,
+    "fit_portraits": False,
     "show_names": True,
     "show_guides": True,
     "max_backups": 30,
@@ -1386,6 +1386,40 @@ class SystemDef:
                     out.append(default[i] if i < len(default) else 0.0)
         return out
 
+    CELL_OVR_RE = re.compile(r"^cell\.([0-9*]+)-([0-9*]+)\.([a-z]+)$")
+
+    def cell_overrides(self):
+        """Ikemen GO per-cell overrides: {"col-row": {prop: value}}; col/row may be "*"."""
+        out = {}
+        for k, v in self.values.items():
+            m = self.CELL_OVR_RE.match(k)
+            if not m:
+                continue
+            d = out.setdefault(f"{m.group(1)}-{m.group(2)}", {})
+            prop, val = m.group(3), v.strip()
+            if prop in ("offset", "spacing", "scale"):
+                d[prop] = tuple(numlist(val, 2, [0, 0]))
+            elif prop == "facing":
+                d[prop] = int(numlist(val, 1, [0])[0])
+            elif prop == "skip":
+                d[prop] = val not in ("", "0")
+            elif prop in ("xshear", "angle", "xangle", "yangle", "focallength"):
+                d[prop] = numlist(val, 1, [0])[0]
+            elif prop == "projection":
+                d[prop] = unquote(val).lower()
+        return out
+
+    def base_transform(self, prefix):
+        """Scale/facing/rotation/projection of a [Select Info] sprite element such as cell.bg or portrait."""
+        v = self.values
+        return {"scale": tuple(self.nums(prefix + ".scale", 2, [1, 1], repeat=True)),
+                "facing": int(self.nums(prefix + ".facing", 1, [1])[0]) or 1,
+                "angle": self.nums(prefix + ".angle", 1, [0])[0],
+                "xangle": self.nums(prefix + ".xangle", 1, [0])[0],
+                "yangle": self.nums(prefix + ".yangle", 1, [0])[0],
+                "projection": unquote(v.get(prefix + ".projection", "")).lower(),
+                "focallength": self.nums(prefix + ".focallength", 1, [0])[0]}
+
     def cell_mods(self):
         skip, offsets = set(), {}
         for k, v in self.values.items():
@@ -1432,17 +1466,157 @@ class SystemDef:
         self.tf.save()
 
 
+def cell_override(L, c, r):
+    """The override table Ikemen uses for a cell: exact, then column, then row, then *-* (first match only)."""
+    ov = L.get("overrides") or {}
+    return ov.get(f"{c}-{r}") or ov.get(f"{c}-*") or ov.get(f"*-{r}") or ov.get("*-*")
+
+
+def cell_spacing(L, ov):
+    if ov and "spacing" in ov:
+        a, b = ov["spacing"]
+        if a != 0:
+            return (a, a) if b == 0 else (a, b)
+        if b != 0:
+            return (a, b)
+    return L["spacing"]
+
+
+def exact_skips(L):
+    return {k for k, d in (L.get("overrides") or {}).items() if d.get("skip") and "*" not in k}
+
+
 def compute_cells(L):
+    """Cells in roster order as (row, col, x, y). Like Ikemen, a cell skipped by its exact key gets an automatic
+    skipslot (so roster entries flow past it); a cell skipped only by a wildcard still uses up an entry."""
     cells = []
+    skips = exact_skips(L)
     for r in range(int(L["rows"])):
         for c in range(int(L["cols"])):
-            if (c, r) in L.get("skip", ()):
+            if f"{c}-{r}" in skips:
                 continue
-            ox, oy = L.get("offsets", {}).get((c, r), (0.0, 0.0))
-            x = L["pos"][0] + c * (L["cell"][0] + L["spacing"][0]) + ox
-            y = L["pos"][1] + r * (L["cell"][1] + L["spacing"][1]) + oy
+            ov = cell_override(L, c, r)
+            sp = cell_spacing(L, ov)
+            off = ov.get("offset", (0.0, 0.0)) if ov else (0.0, 0.0)
+            x = L["pos"][0] + c * (L["cell"][0] + sp[0]) + off[0]
+            y = L["pos"][1] + r * (L["cell"][1] + sp[1]) + off[1]
             cells.append((r, c, x, y))
     return cells
+
+
+def cell_transform(base, ov):
+    """Ikemen's getCellTransform: a non-zero / non-empty override value wins over the element's own value."""
+    t = dict(base)
+    if ov:
+        if "scale" in ov and (ov["scale"][0] != 0 or ov["scale"][1] != 0):
+            t["scale"] = ov["scale"]
+        if ov.get("facing"):
+            t["facing"] = ov["facing"]
+        for k in ("angle", "xangle", "yangle", "focallength"):
+            if ov.get(k):
+                t[k] = ov[k]
+        if ov.get("projection"):
+            t["projection"] = ov["projection"]
+    return t
+
+
+def _mat3_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _rotation(xangle, yangle, angle):
+    """Same order as Ikemen's renderer: Rx(-xangle) * Ry(yangle) * Rz(angle), y pointing up."""
+    def rx(t):
+        c, s_ = math.cos(t), math.sin(t)
+        return [[1, 0, 0], [0, c, -s_], [0, s_, c]]
+
+    def ry(t):
+        c, s_ = math.cos(t), math.sin(t)
+        return [[c, 0, s_], [0, 1, 0], [-s_, 0, c]]
+
+    def rz(t):
+        c, s_ = math.cos(t), math.sin(t)
+        return [[c, -s_, 0], [s_, c, 0], [0, 0, 1]]
+    d = math.pi / 180.0
+    return _mat3_mul(_mat3_mul(rx(-xangle * d), ry(yangle * d)), rz(angle * d))
+
+
+def needs_warp(t):
+    return bool(t.get("angle") or t.get("xangle") or t.get("yangle") or (t.get("facing", 1) < 0)
+                or (is_perspective(t) and t.get("focallength", 0) > 0))
+
+
+def is_perspective(t):
+    return (t.get("projection") or "") in ("perspective", "perspective2", "1", "2")
+
+
+def sprite_homography(px, py, ax, ay, t, lw, lh):
+    """3x3 matrix taking sprite pixel (u, v, 1) to screen (X*D, Y*D, D) in screenpack units, following
+    Ikemen's renderer: scale & facing about the axis, rotate about the draw point, then (for perspective)
+    project from a camera at the screen centre that is `focallength` away."""
+    sx, sy = t["scale"]
+    fac = -1 if t.get("facing", 1) < 0 else 1
+    local = [[fac * sx, 0, -fac * ax * sx], [0, -sy, ay * sy], [0, 0, 0]]  # -> (dx, dy_up, 0)
+    a = _mat3_mul(_rotation(t.get("xangle", 0), t.get("yangle", 0), t.get("angle", 0)), local)
+    xs = [a[0][0], a[0][1], a[0][2] + px]
+    ys = [-a[1][0], -a[1][1], -a[1][2] + py]
+    z = a[2]
+    f = t.get("focallength", 0)
+    if is_perspective(t) and f > 0:
+        cx, cy = (px, py) if t.get("projection") in ("perspective2", "2") else (lw / 2, lh / 2)
+        d = [-z[0], -z[1], f - z[2]]
+        return [[cx * d[0] + f * xs[0], cx * d[1] + f * xs[1], cx * d[2] + f * (xs[2] - cx)],
+                [cy * d[0] + f * ys[0], cy * d[1] + f * ys[1], cy * d[2] + f * (ys[2] - cy)],
+                d]
+    return [xs, ys, [0, 0, 1]]
+
+
+def apply_h(hm, u, v):
+    xn = hm[0][0] * u + hm[0][1] * v + hm[0][2]
+    yn = hm[1][0] * u + hm[1][1] * v + hm[1][2]
+    d = hm[2][0] * u + hm[2][1] * v + hm[2][2]
+    if abs(d) < 1e-9:
+        return None
+    return xn / d, yn / d, d
+
+
+def inv3(m):
+    a, b, c = m[0]
+    d, e, f = m[1]
+    g, h, i = m[2]
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-12:
+        return None
+    k = 1.0 / det
+    return [[(e * i - f * h) * k, (c * h - b * i) * k, (b * f - c * e) * k],
+            [(f * g - d * i) * k, (a * i - c * g) * k, (c * d - a * f) * k],
+            [(d * h - e * g) * k, (b * g - a * h) * k, (a * e - b * d) * k]]
+
+
+def warp_rgba(w, h, rgba, hinv, x0, y0, bw, bh, step):
+    """Render a sprite through the inverse homography into a bw x bh RGBA box (nearest neighbour)."""
+    out = bytearray(bw * bh * 4)
+    h00, h01, h02 = hinv[0]
+    h10, h11, h12 = hinv[1]
+    h20, h21, h22 = hinv[2]
+    w4 = w * 4
+    o = 0
+    for j in range(bh):
+        yl = y0 + (j + 0.5) * step
+        a = h01 * yl + h02
+        b = h11 * yl + h12
+        c = h21 * yl + h22
+        for i in range(bw):
+            xl = x0 + (i + 0.5) * step
+            d = h20 * xl + c
+            if d > 1e-9:
+                u = (h00 * xl + a) / d
+                v = (h10 * xl + b) / d
+                if 0 <= u < w and 0 <= v < h:
+                    k = int(v) * w4 + int(u) * 4
+                    out[o:o + 4] = rgba[k:k + 4]
+            o += 4
+    return bytes(out)
 
 
 def autofit(n, area, ratio, keep_cols=None, square=True):
@@ -5214,26 +5388,46 @@ class VSelectFeatures:
         slots = self.grid_slots()
         locks = self.locked_cells()
         cw, ch = L["cell"]
-        cpx, cpy = cw * s, ch * s
+        cpx = cw * s
         sel_ids = {id(t) for t in self.selected_top_slots()}
         show_p, show_n, show_h = self.v_show_p.get(), self.v_names.get(), self.v_hidden.get()
         fsize = int(max(6, min(10, cpx / 6)))
         cell_bg = self._fixed.get("cell_bg")
         rnd_spr = self._fixed.get("cell_random")
+        tr_bg0 = self._fixed.get("tr_bg") or {"scale": (1.0, 1.0), "facing": 1}
+        tr_rnd0 = self._fixed.get("tr_random") or {"scale": (1.0, 1.0), "facing": 1}
+        tr_p0 = dict(self._fixed.get("tr_portrait") or {"facing": 1})
+        tr_p0["scale"] = tuple(L["pscale"])
+        n_sprites = max(1, len(cells) * (2 if art else 1))
+        self._warp_limit = max(900, min(12000, 300000 // n_sprites))
         for i, (r, c, x, y) in enumerate(cells):
             slot = slots[i] if i < len(slots) else None
             kind, label, ci, count, hidden = self._slot_visual(slot)
             hidden = hidden.strip() if hidden else ""
             if hidden == "0":
                 hidden = ""
-            x0, y0, x1, y1 = X(x), Y(y), X(x + cw), Y(y + ch)
+            ov = cell_override(L, c, r)
+            tr_bg = cell_transform(tr_bg0, ov)
+            tr_rnd = cell_transform(tr_rnd0, ov)
+            tr_p = cell_transform(tr_p0, ov)
+            # the cell box: cell.size, enlarged/shrunk like the cell background by any per-cell scale override
+            bsx = tr_bg["scale"][0] / tr_bg0["scale"][0] if tr_bg0["scale"][0] else 1.0
+            bsy = tr_bg["scale"][1] / tr_bg0["scale"][1] if tr_bg0["scale"][1] else 1.0
+            box_t = dict(tr_bg, scale=(bsx, bsy))
+            quad = self._quad(x, y, cw, ch, box_t, lw, lh, X, Y)
+            xs_, ys_ = [q[0] for q in quad], [q[1] for q in quad]
+            x0, y0, x1, y1 = min(xs_), min(ys_), max(xs_), max(ys_)
+            bpx, bpy = x1 - x0, y1 - y0
+            flat = [v for q in quad for v in q]
+            if ov and ov.get("skip"):
+                cv.create_polygon(*flat, fill="", outline="#3a2a2a", dash=(1, 2))
+                self._cell_hits.append((x0, y0, x1, y1, i))
+                continue
             drew_bg = False
             if art and cell_bg and (slot is not None or L["showempty"]) and hidden not in ("1", "2"):
-                res = self._motif_photo(cell_bg[0], cell_bg[1], s, s)
-                if res:
-                    ph, axo, ayo, _, _ = res
-                    cv.create_image(x0 - axo, y0 - ayo, image=ph, anchor="nw")
-                    drew_bg = True
+                key, data = self._motif_data(*cell_bg)
+                if data:
+                    drew_bg = self._draw_sprite(cv, key, data, x, y, tr_bg, s, X, Y, lw, lh)
             fill, outline, dash = {
                 "char": ("#273047", "#56627d", None), "group": ("#2b2747", C["purple"], None),
                 "random": ("#3a2f18", C["accent"], None), "missing": ("#3b1d1d", C["danger"], None),
@@ -5244,56 +5438,68 @@ class VSelectFeatures:
                 fill = ""
                 outline = {"group": C["purple"], "missing": C["danger"]}.get(kind, "")
             if outline or fill:
-                cv.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline, dash=dash)
+                cv.create_polygon(*flat, fill=fill, outline=outline, dash=dash)
             img = None
             draw_portrait = show_p and ci and (hidden in ("", "3") or show_h)
             if hidden == "3" and not show_h:
                 kind, draw_portrait = "random", False
             if draw_portrait:
-                img = self._portrait_image(ci, L, s, cpx, cpy)
-                if img:
-                    ph, axo, ayo = img
-                    if self.v_fit_p.get():
-                        cv.create_image((x0 + x1) / 2, (y0 + y1) / 2, image=ph)
-                    else:
-                        cv.create_image(X(x + L["pofs"][0]) - axo, Y(y + L["pofs"][1]) - ayo, image=ph,
-                                        anchor="nw")
-            if kind == "random":
-                res = self._motif_photo(rnd_spr[0], rnd_spr[1], s, s) if (art and rnd_spr) else None
-                if res:
-                    ph, axo, ayo, _, _ = res
-                    cv.create_image(x0 - axo, y0 - ayo, image=ph, anchor="nw")
+                if self.v_fit_p.get():
+                    img = self._portrait_image(ci, L, s, bpx, bpy)
+                    if img:
+                        cv.create_image((x0 + x1) / 2, (y0 + y1) / 2, image=img[0])
                 else:
+                    key, data = self._portrait_data(ci, L)
+                    if data:
+                        lcw = ci.localcoord_w() or 320.0
+                        res_fix = (_num(ci.info.get("portraitscale"), 0) or 1.0) * lw / lcw
+                        tp = dict(tr_p, scale=(tr_p["scale"][0] * res_fix, tr_p["scale"][1] * res_fix))
+                        img = self._draw_sprite(cv, key, data, x + L["pofs"][0], y + L["pofs"][1], tp, s, X, Y,
+                                                lw, lh)
+            if kind == "random":
+                drew = False
+                if art and rnd_spr:
+                    key, data = self._motif_data(*rnd_spr)
+                    if data:
+                        drew = self._draw_sprite(cv, key, data, x + L["pofs"][0], y + L["pofs"][1], tr_rnd, s,
+                                                 X, Y, lw, lh)
+                if not drew:
                     cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="?", fill=C["accent"],
-                                   font=(UI_FONT, int(max(7, min(28, cpy * 0.6))), "bold"))
-            elif label and ((show_n and cpx >= 40) or not img) and cpx >= 14 and (hidden in ("", "3") or show_h):
-                maxc = max(2, int(cpx / (fsize * 0.62)))
+                                   font=(UI_FONT, int(max(7, min(28, bpy * 0.6))), "bold"))
+            elif label and ((show_n and bpx >= 40) or not img) and bpx >= 14 and (hidden in ("", "3") or show_h):
+                maxc = max(2, int(bpx / (fsize * 0.62)))
                 txt = label if len(label) <= maxc else label[:maxc - 1] + "…"
                 if img:
                     cv.create_rectangle(x0, y1 - fsize - 5, x1, y1, fill="#000000", outline="", stipple="gray50")
                     cv.create_text((x0 + x1) / 2, y1 - (fsize + 4) / 2, text=txt, fill="#ffffff",
                                    font=(UI_FONT, fsize))
                 else:
-                    cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=txt, width=max(10, cpx - 2),
+                    cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=txt, width=max(10, bpx - 2),
                                    fill=C["danger"] if kind == "missing" else "#dfe4ee", font=(UI_FONT, fsize))
             if hidden and show_h:
-                cv.create_rectangle(x0, y0, x1, y1, fill="#000000", outline="#8a8f9c", stipple="gray50", dash=(2, 2))
+                cv.create_polygon(*flat, fill="#000000", outline="#8a8f9c", stipple="gray50", dash=(2, 2))
                 cv.create_text(x0 + 2, y0 + 1, text=f"H{hidden}", anchor="nw", fill="#d0d4dc",
                                font=(UI_FONT, max(7, fsize - 1), "bold"))
             if kind == "group":
                 cv.create_text(x1 - 2, y1 - 1, text=f"×{count}", anchor="se", fill=C["purple"],
                                font=(UI_FONT, max(7, fsize), "bold"))
             if i in locks:
-                self._draw_lock(cv, x1, y0, int(cpx / 3))
+                self._draw_lock(cv, x1, y0, int(bpx / 3))
             if slot is not None and id(slot) in sel_ids:
-                cv.create_rectangle(x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline=C["accent"], width=2)
+                cv.create_polygon(*flat, fill="", outline=C["accent"], width=2)
             self._cell_hits.append((x0, y0, x1, y1, i))
         for (c, r) in L["skip"]:
             if r < L["rows"] and c < L["cols"]:
-                x = L["pos"][0] + c * (cw + L["spacing"][0])
-                y = L["pos"][1] + r * (ch + L["spacing"][1])
-                cv.create_rectangle(X(x), Y(y), X(x + cw), Y(y + ch), outline="#3a2a2a", dash=(1, 2))
-                cv.create_line(X(x), Y(y), X(x + cw), Y(y + ch), fill="#3a2a2a")
+                ov = cell_override(L, c, r)
+                sp = cell_spacing(L, ov)
+                off = ov.get("offset", (0.0, 0.0)) if ov else (0.0, 0.0)
+                x = L["pos"][0] + c * (cw + sp[0]) + off[0]
+                y = L["pos"][1] + r * (ch + sp[1]) + off[1]
+                tb = cell_transform(tr_bg0, ov)
+                tb = dict(tb, scale=(tb["scale"][0] / (tr_bg0["scale"][0] or 1), tb["scale"][1] / (tr_bg0["scale"][1] or 1)))
+                q = self._quad(x, y, cw, ch, tb, lw, lh, X, Y)
+                cv.create_polygon(*[v for p_ in q for v in p_], fill="", outline="#3a2a2a", dash=(1, 2))
+                cv.create_line(q[0][0], q[0][1], q[2][0], q[2][1], fill="#3a2a2a")
         if art:
             self._draw_bg_layer(cv, 1, X, Y, s, lw, lh)
         warn = []
@@ -5328,6 +5534,9 @@ class VSelectFeatures:
         else:
             txt += f"✔ everything fits ({-over} free cell{'s' if -over != 1 else ''})"
             col = C["ok"]
+        n_ovr = len(L.get("overrides") or {})
+        if n_ovr:
+            txt += f"   •   {n_ovr} per-cell override group{'s' if n_ovr != 1 else ''} (cell.X-Y.*) applied"
         if warn:
             txt += "   •   ⚠ " + "; ".join(warn)
             col = C["warn"] if over <= 0 else col
@@ -5428,6 +5637,14 @@ class VSelectFeatures:
         by0 = min(c[3] for c in cells)
         bx1 = max(c[2] for c in cells) + L["cell"][0]
         by1 = max(c[3] for c in cells) + L["cell"][1]
+        hits = [h for h in getattr(self, "_cell_hits", []) if h[4] < len(cells)]
+        if hits and L.get("overrides"):
+            # cells can be scaled / tilted / projected per cell: frame what is actually drawn
+            _f, gx, gy, gs = g[0], g[1], g[2], g[3]
+            bx0 = min(bx0, min((h[0] - gx) / gs for h in hits))
+            by0 = min(by0, min((h[1] - gy) / gs for h in hits))
+            bx1 = max(bx1, max((h[2] - gx) / gs for h in hits))
+            by1 = max(by1, max((h[3] - gy) / gs for h in hits))
         z = min((W - 60) / max(1.0, (bx1 - bx0) * fit), (H - 60) / max(1.0, (by1 - by0) * fit))
         z = max(ZOOM_STEPS[0], min(ZOOM_STEPS[-1], z))
         s2 = fit * z
@@ -5803,7 +6020,10 @@ class App(VSelectFeatures, tk.Tk):
         opts.pack(fill="x")
         ttk.Label(opts, text="Select screen preview", style="H.TLabel").pack(side="left")
         self.v_show_p = tk.BooleanVar(value=self.settings.get("show_portraits", True))
-        self.v_fit_p = tk.BooleanVar(value=self.settings.get("fit_portraits", True))
+        if not self.settings.get("fit_reset_141"):
+            self.settings["fit_portraits"] = False
+            self.settings["fit_reset_141"] = True
+        self.v_fit_p = tk.BooleanVar(value=self.settings.get("fit_portraits", False))
         self.v_names = tk.BooleanVar(value=self.settings.get("show_names", True))
         self.v_guides = tk.BooleanVar(value=self.settings.get("show_guides", True))
         self.v_art = tk.BooleanVar(value=self.settings.get("show_art", True))
@@ -6969,14 +7189,20 @@ class App(VSelectFeatures, tk.Tk):
                 self.lv_showempty.set(sd.nums("showemptyboxes", 1, [0])[0] != 0)
                 self.lv_moveempty.set(sd.nums("moveoveremptyboxes", 1, [0])[0] != 0)
                 self.lv_wrap.set(sd.nums("wrapping", 1, [0])[0] != 0)
-                skip, offsets = sd.cell_mods()
+                overrides = sd.cell_overrides()
+                skip = {tuple(int(x) for x in k.split("-")) for k in overrides
+                        if "*" not in k and overrides[k].get("skip")}
+                offsets = {}
                 spr = sd.nums("portrait.spr", 2, [9000, 0])
                 guides = {}
                 for key, label in GUIDE_KEYS:
                     if key in sd.values:
                         guides[label] = tuple(sd.nums(key, 2, [0, 0]))
                 self._fixed = {"localcoord": sd.localcoord, "skip": skip, "offsets": offsets,
-                               "portrait_spr": (int(spr[0]), int(spr[1])), "guides": guides}
+                               "portrait_spr": (int(spr[0]), int(spr[1])), "guides": guides,
+                               "overrides": overrides,
+                               "tr_bg": sd.base_transform("cell.bg"), "tr_random": sd.base_transform("cell.random"),
+                               "tr_portrait": sd.base_transform("portrait")}
                 self._fixed["motif_sff"] = motif_sprite_path(self.game, sd)
                 self._fixed["bg"] = select_bg_elements(sd)
                 rgb = numlist(sd.ini.get("selectbgdef", "bgclearcolor", "0,0,0"), 3, [0, 0, 0])
@@ -7020,6 +7246,7 @@ class App(VSelectFeatures, tk.Tk):
             "spacing": (g("sp_x", 0), g("sp_y", 0)), "pofs": (g("po_x", 0), g("po_y", 0)),
             "pscale": (g("ps_x", 1), g("ps_y", 1)), "showempty": self.lv_showempty.get(),
             "skip": self._fixed["skip"], "offsets": self._fixed["offsets"],
+            "overrides": self._fixed.get("overrides", {}),
             "localcoord": self._fixed["localcoord"], "portrait_spr": self._fixed["portrait_spr"],
             "guides": self._fixed["guides"],
         }
@@ -7164,6 +7391,80 @@ class App(VSelectFeatures, tk.Tk):
         finally:
             self.after(150, self._poll)
 
+    def _quad(self, x, y, w, h, t, lw, lh, X, Y):
+        """Canvas corners of a w x h box drawn at (x, y) with transform t (rotation / projection / facing)."""
+        if not needs_warp(t):
+            return [(X(x), Y(y)), (X(x + w * t["scale"][0]), Y(y)),
+                    (X(x + w * t["scale"][0]), Y(y + h * t["scale"][1])), (X(x), Y(y + h * t["scale"][1]))]
+        hm = sprite_homography(x, y, 0, 0, t, lw, lh)
+        pts = []
+        for u, v in ((0, 0), (w, 0), (w, h), (0, h)):
+            p = apply_h(hm, u, v)
+            if p is None or p[2] <= 0:
+                return [(X(x), Y(y)), (X(x + w), Y(y)), (X(x + w), Y(y + h)), (X(x), Y(y + h))]
+            pts.append((X(p[0]), Y(p[1])))
+        return pts
+
+    def _draw_sprite(self, cv, key, data, px, py, t, s, X, Y, lw, lh):
+        """Draw a sprite like Ikemen does: axis at (px, py), scaled, and when needed rotated / flipped /
+        perspective-projected (warped onto its real shape). Returns True when something was drawn."""
+        w, h, rgba, ax, ay = data
+        sx, sy = t["scale"]
+        if sx == 0 or sy == 0:
+            return False
+        if not needs_warp(t) and sx > 0 and sy > 0:
+            tw, th = max(1, min(6000, round(w * sx * s))), max(1, min(6000, round(h * sy * s)))
+            pk = (key, tw, th)
+            ph = self._photo_cache.get(pk)
+            if ph is None:
+                try:
+                    ph = rgba_photo(w, h, rgba, tw, th)
+                except tk.TclError:
+                    return False
+                self._photo_cache[pk] = ph
+            cv.create_image(X(px - ax * sx), Y(py - ay * sy), image=ph, anchor="nw")
+            return True
+        hm = sprite_homography(px, py, ax, ay, t, lw, lh)
+        corners = [apply_h(hm, u, v) for u, v in ((0, 0), (w, 0), (w, h), (0, h))]
+        if any(cn is None or cn[2] <= 0 for cn in corners):
+            return False
+        hinv = inv3(hm)
+        if hinv is None:
+            return False
+        mx, my = min(cn[0] for cn in corners), min(cn[1] for cn in corners)
+        bw = max(1, math.ceil((max(cn[0] for cn in corners) - mx) * s))
+        bh = max(1, math.ceil((max(cn[1] for cn in corners) - my) * s))
+        if bw * bh > 16_000_000:
+            return False
+        limit = getattr(self, "_warp_limit", 4000)
+        m = math.ceil(math.sqrt(bw * bh / limit)) if bw * bh > limit else 1
+        rw, rh = max(1, math.ceil(bw / m)), max(1, math.ceil(bh / m))
+        pk = (key, "warp", tuple(round(v, 5) for row in hm for v in row), round(s, 5), rw, rh, m)
+        ph = self._photo_cache.get(pk)
+        if ph is None:
+            px_ = warp_rgba(w, h, rgba, hinv, mx, my, rw, rh, m / s)
+            try:
+                ph = tk.PhotoImage(data=base64.b64encode(png_encode_rgba(rw, rh, px_)).decode("ascii"),
+                                   format="png")
+            except tk.TclError:
+                return False
+            if m > 1:
+                ph = ph.zoom(m)
+            self._photo_cache[pk] = ph
+        cv.create_image(X(mx), Y(my), image=ph, anchor="nw")
+        return True
+
+    def _portrait_data(self, ci, L):
+        sff = ci.sprite_path()
+        if not sff:
+            return None, None
+        g, n = L["portrait_spr"]
+        key = (str(sff), g, n)
+        data = self.portraits.get(key)
+        if data is None:
+            self.portraits.request(key, str(sff), str(ci.act_path() or ""), g, n)
+        return key, (data or None)
+
     def _portrait_image(self, ci, L, s, cw, ch):
         sff = ci.sprite_path()
         if not sff:
@@ -7182,7 +7483,7 @@ class App(VSelectFeatures, tk.Tk):
             kx = ky = k
             ax = ay = 0
         else:
-            cs = _num(ci.info.get("portraitscale"), 0) or (320.0 / ci.localcoord_w() if ci.localcoord_w() > 0 else 1.0)
+            cs = (_num(ci.info.get("portraitscale"), 0) or 1.0) * L["localcoord"][0] / (ci.localcoord_w() or 320.0)
             kx, ky = L["pscale"][0] * cs * s, L["pscale"][1] * cs * s
         tw, th = max(1, min(1024, round(w * kx))), max(1, min(1024, round(h * ky)))
         pk = (key, tw, th)
