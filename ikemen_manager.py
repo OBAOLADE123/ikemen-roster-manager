@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -1460,10 +1460,64 @@ class SystemDef:
             self.tf.lines.insert(ins, f"{key} = {value}")
         self._parse()
 
+    def remove(self, key):
+        """Delete every line that sets `key` (used when a per-cell override is cleared)."""
+        idxs = sorted(self.lines_idx.get(key.lower(), []), reverse=True)
+        for i in idxs:
+            del self.tf.lines[i]
+        if idxs:
+            self._parse()
+
     def save(self, game_root=None, keep=30):
         if game_root is not None:
             make_backup(self.path, game_root, keep)
         self.tf.save()
+
+
+OVR_FIELDS = ("offset", "spacing", "scale", "facing", "angle", "xangle", "yangle", "projection", "focallength",
+              "skip")
+
+
+def fnum(v, nd=4):
+    v = round(float(v), nd)
+    return fmtnum(0 if v == 0 else v)
+
+
+def format_override(prop, v):
+    if prop in ("offset", "spacing", "scale"):
+        return f"{fnum(v[0])}, {fnum(v[1])}"
+    if prop == "skip":
+        return "1" if v else "0"
+    if prop == "facing":
+        return str(int(v))
+    if prop == "projection":
+        return str(v)
+    return fnum(v)
+
+
+def same_override(a, b):
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        try:
+            return all(abs(float(x) - float(y)) < 1e-6 for x, y in zip(a, b))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(a - b) < 1e-6
+    return a == b
+
+
+def override_changes(old, new):
+    """Per-cell override keys to write ({sysdef key: value}) and to delete ([sysdef key]) to turn old into new."""
+    sets, dels = {}, []
+    for k in sorted(set(old) | set(new)):
+        o, n = old.get(k, {}), new.get(k, {})
+        for prop in OVR_FIELDS:
+            key = f"cell.{k}.{prop}"
+            if prop in n and (prop not in o or not same_override(o[prop], n[prop])):
+                sets[key] = format_override(prop, n[prop])
+            elif prop in o and prop not in n:
+                dels.append(key)
+    return sets, dels
 
 
 def cell_override(L, c, r):
@@ -1617,6 +1671,122 @@ def warp_rgba(w, h, rgba, hinv, x0, y0, bw, bh, step):
                     out[o:o + 4] = rgba[k:k + 4]
             o += 4
     return bytes(out)
+
+
+def box_transform(tr_bg0, ov):
+    """Transform of a cell's box (cell.size): the per-cell scale relative to cell.bg.scale, plus rotation."""
+    t = cell_transform(tr_bg0, ov)
+    b = tr_bg0["scale"]
+    return dict(t, scale=(t["scale"][0] / b[0] if b[0] else 1.0, t["scale"][1] / b[1] if b[1] else 1.0))
+
+
+def cell_corners(L, tr_bg0, r, c, x, y):
+    """The four corners of a cell's box on screen, in screenpack units (perspective included)."""
+    cw, ch = L["cell"]
+    t = box_transform(tr_bg0, cell_override(L, c, r))
+    if not needs_warp(t):
+        w, h = cw * t["scale"][0], ch * t["scale"][1]
+        return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+    lw, lh = L["localcoord"]
+    hm = sprite_homography(x, y, 0, 0, t, lw, lh)
+    out = []
+    for u, v in ((0, 0), (cw, 0), (cw, ch), (0, ch)):
+        p = apply_h(hm, u, v)
+        if p is None or p[2] <= 0:
+            return [(x, y), (x + cw, y), (x + cw, y + ch), (x, y + ch)]
+        out.append(p[:2])
+    return out
+
+
+def grid_bounds(L, tr_bg0, rows=None, cols=None):
+    """Bounding box (x0, y0, x1, y1) of the drawn grid, or of some rows / columns of it."""
+    xs, ys = [], []
+    for r, c, x, y in compute_cells(L):
+        if (rows is not None and r not in rows) or (cols is not None and c not in cols):
+            continue
+        ov = cell_override(L, c, r)
+        if ov and ov.get("skip"):
+            continue
+        for px, py in cell_corners(L, tr_bg0, r, c, x, y):
+            xs.append(px)
+            ys.append(py)
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def settle_1d(measure, shift, target, iters=12, tol=0.01):
+    """Move something (shift) until measure() reaches target. Uses the measured slope (secant), because
+    perspective makes a 1-unit move show up as more or less than 1 unit on screen. Returns "ok", "close" or
+    "stuck" (moving had no effect, e.g. another override controls those cells)."""
+    cur, slope = measure(), 1.0
+    for _ in range(iters):
+        err = target - cur
+        if abs(err) < tol:
+            return "ok"
+        step = err / slope
+        shift(step)
+        new = measure()
+        sl = (new - cur) / step
+        if abs(sl) < 1e-6:
+            shift(-step)
+            return "stuck"
+        slope = max(0.2, min(5.0, sl))
+        cur = new
+    return "ok" if abs(target - cur) < tol else "close"
+
+
+def scale_grid_state(st, kx, ky, ax, ay):
+    """Scale a whole select grid about the point (ax, ay): positions, cell size, spacing, offsets, sprite scales
+    and per-cell overrides all change together so the grid keeps its look."""
+    o = dict(st["lv"])
+    o["pos_x"] = ax + (st["lv"]["pos_x"] - ax) * kx
+    o["pos_y"] = ay + (st["lv"]["pos_y"] - ay) * ky
+    for kk, f in (("cell_w", kx), ("cell_h", ky), ("sp_x", kx), ("sp_y", ky), ("po_x", kx), ("po_y", ky),
+                  ("ps_x", kx), ("ps_y", ky)):
+        o[kk] = st["lv"][kk] * f
+    km = math.sqrt(abs(kx * ky))
+    ovr = {}
+    for key, d in st["ovr"].items():
+        n = dict(d)
+        if "offset" in d:
+            n["offset"] = (d["offset"][0] * kx, d["offset"][1] * ky)
+        if "spacing" in d:
+            a, b = d["spacing"]
+            if a != 0 and b == 0:
+                n["spacing"] = (a * kx, 0.0) if abs(kx - ky) < 1e-9 else (a * kx, a * ky)
+            else:
+                n["spacing"] = (a * kx, b * ky)
+        if "scale" in d:
+            n["scale"] = (d["scale"][0] * kx, d["scale"][1] * ky)
+        if d.get("focallength"):
+            n["focallength"] = d["focallength"] * km
+        ovr[key] = n
+    sc = {p: (v[0] * kx, v[1] * ky) for p, v in st["scales"].items()}
+    return {"lv": o, "ovr": ovr, "scales": sc}
+
+
+def interpolate_override_lines(lines):
+    """Blend per-row (or per-column) settings from the first line to the last: numbers change evenly, and the
+    first line's projection is copied. `lines` is a list of override dicts (or None); returns the new list."""
+    n = len(lines)
+    if n < 3:
+        return lines
+    a, b = lines[0] or {}, lines[-1] or {}
+    out = [dict(x) if x else {} for x in lines]
+    for i in range(1, n - 1):
+        f = i / (n - 1)
+        d = out[i]
+        for prop in ("offset", "spacing", "scale"):
+            if prop in a and prop in b:
+                d[prop] = tuple(a[prop][j] + (b[prop][j] - a[prop][j]) * f for j in range(2))
+        for prop in ("angle", "xangle", "yangle", "focallength"):
+            if prop in a and prop in b:
+                d[prop] = a[prop] + (b[prop] - a[prop]) * f
+        for prop in ("projection", "facing"):
+            if prop in a:
+                d[prop] = a[prop]
+    return out
 
 
 def autofit(n, area, ratio, keep_cols=None, square=True):
@@ -3469,6 +3639,360 @@ class AutoFitDialog(tk.Toplevel):
 
 
 # ----------------------------------------------------------------------------
+class RowsColsDialog(tk.Toplevel):
+    """Per-row and per-column settings (Ikemen GO's cell.*-<row>.* and cell.<col>-*.* overrides)."""
+    FIELDS = [("ox", "Offset X", 7), ("oy", "Offset Y", 7), ("sx", "Spacing X", 7), ("sy", "Spacing Y", 7),
+              ("sc", "Scale", 9), ("xa", "Tilt X°", 6), ("ya", "Tilt Y°", 6), ("an", "Angle°", 6),
+              ("pj", "Projection", 12), ("fl", "Focal length", 8)]
+    PROJECTIONS = ["", "orthographic", "perspective", "perspective2"]
+    MANAGED = ("offset", "spacing", "scale", "xangle", "yangle", "angle", "projection", "focallength", "skip")
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.withdraw()
+        self.app = app
+        self._loading = False
+        self.title("Rows & Columns")
+        self.configure(bg=C["bg"])
+        self.transient(app)
+        app.push_grid_undo()
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, wraplength=900, justify="left", text=(
+            "Give each row or column its own position, spacing, size, tilt and perspective. The preview updates as "
+            "you type. Leave a box empty to use the main grid settings. Spacing Y left empty means \"same as "
+            "Spacing X\" (Ikemen GO's rule). Scale takes one number, or two (x, y). Use Centre and Stack to line "
+            "rows back up after changing their sizes, even in perspective.")).pack(anchor="w")
+        self.note = ttk.Label(body, text="", style="Muted.TLabel", wraplength=900, justify="left")
+        self.note.pack(anchor="w", pady=(4, 6))
+        self.nb = ttk.Notebook(body)
+        self.nb.pack(fill="both", expand=True)
+        self.tabs = {}
+        for kind in ("row", "col"):
+            self._build_tab(kind)
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="Undo Grid Change", command=self.undo).pack(side="left")
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Save to system.def", style="Accent.TButton",
+                   command=lambda: self.app.save_layout()).pack(side="right", padx=(0, 6))
+        self.geometry("1000x560")
+        center_on(self, app)
+        self.deiconify()
+
+    # ---------------------------------------------------------------- building
+    def _keys(self, kind):
+        L = self.app.current_layout()
+        n = L["rows"] if kind == "row" else L["cols"]
+        keys = [f"*-{i}" if kind == "row" else f"{i}-*" for i in range(n)]
+        return keys
+
+    def _build_tab(self, kind):
+        word = "row" if kind == "row" else "column"
+        frame = ttk.Frame(self.nb, padding=8)
+        self.nb.add(frame, text="Rows" if kind == "row" else "Columns")
+        tools = ttk.Frame(frame)
+        tools.pack(fill="x", pady=(0, 6))
+        gap = tk.StringVar(value="2")
+        ttk.Button(tools, text="Blend First → Last", command=lambda: self.blend(kind)).pack(side="left")
+        ttk.Button(tools, text="Centre", command=lambda: self.centre(kind)).pack(side="left", padx=(6, 0))
+        ttk.Button(tools, text="Stack", command=lambda: self.stack(kind)).pack(side="left", padx=(6, 0))
+        ttk.Label(tools, text="gap").pack(side="left", padx=(6, 2))
+        ttk.Spinbox(tools, from_=-500, to=500, increment=1, textvariable=gap, width=5).pack(side="left")
+        ttk.Button(tools, text=f"Clear All {word.title()}s", command=lambda: self.clear(kind)).pack(side="right")
+        hint = {"row": "Blend fills the rows between the first and last from their values. Centre lines each row up "
+                       "on the grid's middle; Stack puts each row under the one before with this gap.",
+                "col": "Blend fills the columns between the first and last. Centre lines each column up on the "
+                       "grid's middle vertically; Stack puts each column right of the one before."}[kind]
+        ttk.Label(frame, text=hint, style="Muted.TLabel", wraplength=900, justify="left").pack(anchor="w")
+        holder = ttk.Frame(frame)
+        holder.pack(fill="both", expand=True, pady=(6, 0))
+        canvas = tk.Canvas(holder, bg=C["bg"], highlightthickness=0)
+        sb = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas)
+        canvas.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.tabs[kind] = {"inner": inner, "canvas": canvas, "gap": gap, "vars": {}, "keys": []}
+        self._fill(kind)
+
+    def _fill(self, kind):
+        tab = self.tabs[kind]
+        inner = tab["inner"]
+        for w in inner.winfo_children():
+            w.destroy()
+        self._loading = True
+        try:
+            ttk.Label(inner, text="Row" if kind == "row" else "Column", style="Muted.TLabel").grid(
+                row=0, column=0, sticky="w", padx=(0, 8))
+            for j, (_k, label, _w) in enumerate(self.FIELDS):
+                ttk.Label(inner, text=label, style="Muted.TLabel").grid(row=0, column=1 + j, sticky="w", padx=2)
+            ttk.Label(inner, text="Skip", style="Muted.TLabel").grid(row=0, column=1 + len(self.FIELDS), padx=2)
+            keys = self._keys(kind)
+            if kind == "row":
+                keys = ["*-*"] + keys
+            tab["keys"] = keys
+            tab["vars"] = {}
+            ov = self.app._fixed.get("overrides") or {}
+            for i, key in enumerate(keys):
+                if key == "*-*":
+                    label = "All cells"
+                else:
+                    n = int(key.split("-")[1] if kind == "row" else key.split("-")[0])
+                    label = f"{'Row' if kind == 'row' else 'Column'} {n + 1}  ({key})"
+                ttk.Label(inner, text=label).grid(row=1 + i, column=0, sticky="w", padx=(0, 8), pady=1)
+                vals = self._display(ov.get(key) or {})
+                vs = {}
+                for j, (fk, _label, width) in enumerate(self.FIELDS):
+                    v = tk.StringVar(value=vals[fk])
+                    if fk == "pj":
+                        w = ttk.Combobox(inner, textvariable=v, values=self.PROJECTIONS, width=width,
+                                         state="readonly")
+                    else:
+                        w = ttk.Entry(inner, textvariable=v, width=width)
+                    w.grid(row=1 + i, column=1 + j, sticky="w", padx=2, pady=1)
+                    v.trace_add("write", lambda *a, k=key, kd=kind: self._on_edit(kd, k))
+                    vs[fk] = v
+                b = tk.BooleanVar(value=bool(vals["skip"]))
+                ttk.Checkbutton(inner, variable=b, command=lambda k=key, kd=kind: self._on_edit(kd, k)).grid(
+                    row=1 + i, column=1 + len(self.FIELDS), padx=2)
+                vs["skip"] = b
+                tab["vars"][key] = vs
+        finally:
+            self._loading = False
+        self._update_note()
+
+    def refresh(self):
+        for kind in self.tabs:
+            self._fill(kind)
+
+    def sync_counts(self):
+        """Called by the app when the grid changes: rebuild the lists if the number of rows/columns changed."""
+        if self._loading:
+            return
+        for kind, tab in self.tabs.items():
+            keys = self._keys(kind)
+            if kind == "row":
+                keys = ["*-*"] + keys
+            if keys != tab["keys"]:
+                self._fill(kind)
+        self._update_note()
+
+    @staticmethod
+    def _display(d):
+        out = {k: "" for k, _l, _w in RowsColsDialog.FIELDS}
+        out["skip"] = bool(d.get("skip"))
+        if "offset" in d:
+            out["ox"], out["oy"] = fnum(d["offset"][0], 3), fnum(d["offset"][1], 3)
+        if "spacing" in d:
+            a, b = d["spacing"]
+            out["sx"] = fnum(a, 3)
+            out["sy"] = fnum(b, 3) if b != 0 else ""
+        if "scale" in d:
+            a, b = d["scale"]
+            out["sc"] = fnum(a, 4) if abs(a - b) < 1e-9 else f"{fnum(a, 4)}, {fnum(b, 4)}"
+        for fk, prop in (("xa", "xangle"), ("ya", "yangle"), ("an", "angle"), ("fl", "focallength")):
+            if prop in d:
+                out[fk] = fnum(d[prop], 3)
+        out["pj"] = d.get("projection", "")
+        return out
+
+    def _parse(self, vs, old):
+        def num(t):
+            t = t.strip()
+            if not t:
+                return None
+            try:
+                return float(t)
+            except ValueError:
+                return None
+        d = {k: v for k, v in (old or {}).items() if k not in self.MANAGED}
+        ox, oy = num(vs["ox"].get()), num(vs["oy"].get())
+        if ox is not None or oy is not None:
+            d["offset"] = (ox or 0.0, oy or 0.0)
+        sx, sy = num(vs["sx"].get()), num(vs["sy"].get())
+        if sx is not None or sy is not None:
+            d["spacing"] = (sx or 0.0, sy or 0.0)
+        sc = [x for x in re.split(r"[,\s]+", vs["sc"].get().strip()) if x]
+        try:
+            scv = [float(x) for x in sc]
+        except ValueError:
+            scv = []
+        if scv:
+            d["scale"] = (scv[0], scv[1] if len(scv) > 1 else scv[0])
+        for fk, prop in (("xa", "xangle"), ("ya", "yangle"), ("an", "angle"), ("fl", "focallength")):
+            v = num(vs[fk].get())
+            if v is not None:
+                d[prop] = v
+        pj = vs["pj"].get().strip()
+        if pj:
+            d["projection"] = pj
+        if vs["skip"].get():
+            d["skip"] = True
+        return d
+
+    def _on_edit(self, kind, key):
+        if self._loading:
+            return
+        ov = self.app._fixed.setdefault("overrides", {})
+        d = self._parse(self.tabs[kind]["vars"][key], ov.get(key))
+        if d:
+            ov[key] = d
+        else:
+            ov.pop(key, None)
+        self._loading = True
+        try:
+            self.app._overrides_changed()
+        finally:
+            self._loading = False
+        self._update_note()
+
+    def _update_note(self):
+        ov = self.app._fixed.get("overrides") or {}
+        rows = [k for k in ov if k.startswith("*-") and k != "*-*"]
+        cols = [k for k in ov if k.endswith("-*") and k != "*-*"]
+        exact = [k for k in ov if "*" not in k]
+        bits = []
+        if rows and cols:
+            bits.append("⚠ Both row and column lines are set. Ikemen GO uses only one line per cell (single cell, "
+                        "then column, then row, then All), so where a column line applies, the row line is ignored "
+                        "for those cells instead of being added to it.")
+        if exact:
+            bits.append(f"{len(exact)} single-cell line(s) (cell.C-R.*) are kept as they are and win over these.")
+        if not self.app.game or not self.app.game.is_ikemen:
+            bits.append("⚠ Per-row and per-column settings are an Ikemen GO feature; MUGEN ignores them.")
+        try:
+            self.note.configure(text="   ".join(bits))
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- tools
+    def _line_keys(self, kind):
+        return self._keys(kind)
+
+    def _ctx(self):
+        L = self.app.current_layout()
+        return L, self.app._fixed.get("tr_bg") or {"scale": (1.0, 1.0), "facing": 1}
+
+    def blend(self, kind):
+        keys = self._line_keys(kind)
+        ov = self.app._fixed.setdefault("overrides", {})
+        if len(keys) < 3 or not ov.get(keys[0]) or not ov.get(keys[-1]):
+            word = "row" if kind == "row" else "column"
+            messagebox.showinfo("Blend", f"Fill in the first and last {word} first, then Blend sets every {word} "
+                                         "in between so the change is gradual.", parent=self)
+            return
+        self.app.push_grid_undo()
+        new = interpolate_override_lines([ov.get(k) for k in keys])
+        for k, d in zip(keys, new):
+            if d:
+                ov[k] = d
+        self.app._overrides_changed()
+        self.refresh()
+        self.app.log(f"Blended the {'rows' if kind == 'row' else 'columns'} from first to last (not saved yet)")
+
+    def _align(self, kind, mode):
+        L, tr = self._ctx()
+        keys = self._line_keys(kind)
+        ov = self.app._fixed.setdefault("overrides", {})
+        try:
+            gap = float(self.tabs[kind]["gap"].get())
+        except ValueError:
+            gap = 0.0
+
+        def sel(i):
+            return {"rows": {i}} if kind == "row" else {"cols": {i}}
+        present = [i for i in range(len(keys)) if grid_bounds(L, tr, **sel(i))]
+        if not present:
+            return
+        if mode == "centre":
+            # line every row/column up on their shared middle, so the grid as a whole stays where it is
+            mids = [(lambda b: (b[0] + b[2]) / 2 if kind == "row" else (b[1] + b[3]) / 2)(grid_bounds(L, tr, **sel(i)))
+                    for i in present]
+            target_mid = sum(mids) / len(mids)
+        self.app.push_grid_undo()
+        stuck, prev = [], None
+        for i in present:
+            key = keys[i]
+            if mode == "stack" and prev is None:
+                prev = grid_bounds(L, tr, **sel(i))
+                continue
+            created = key not in ov
+            vertical = (kind == "row") == (mode == "stack")
+            if mode == "centre":
+                idx = (0, 2) if kind == "row" else (1, 3)
+                target = target_mid
+
+                def measure(i=i, idx=idx):
+                    b = grid_bounds(L, tr, **sel(i))
+                    return (b[idx[0]] + b[idx[1]]) / 2
+            else:
+                target = (prev[3] if kind == "row" else prev[2]) + gap
+
+                def measure(i=i):
+                    b = grid_bounds(L, tr, **sel(i))
+                    return b[1] if kind == "row" else b[0]
+
+            def shift(d, key=key, vertical=vertical):
+                self._shift(key, 0.0 if vertical else d, d if vertical else 0.0)
+            if settle_1d(measure, shift, target, tol=0.02) == "stuck":
+                if created and ov.get(key) == {"offset": (0.0, 0.0)}:
+                    ov.pop(key, None)
+                stuck.append(i + 1)
+            prev = grid_bounds(L, tr, **sel(i))
+        for key in keys:
+            d = ov.get(key)
+            if d and "offset" in d:
+                d["offset"] = (round(d["offset"][0], 2), round(d["offset"][1], 2))
+        self.app._overrides_changed()
+        self.refresh()
+        word = "rows" if kind == "row" else "columns"
+        self.app.log(f"{'Centred' if mode == 'centre' else 'Stacked'} the {word} (not saved yet)")
+        if stuck:
+            messagebox.showinfo("Rows & Columns", f"Some {word} couldn't be moved ({', '.join(map(str, stuck))}) "
+                                "because a column or single-cell line controls their cells.", parent=self)
+
+    def _shift(self, key, dx, dy):
+        ov = self.app._fixed.setdefault("overrides", {})
+        d = ov.setdefault(key, {})
+        o = d.get("offset", (0.0, 0.0))
+        d["offset"] = (o[0] + dx, o[1] + dy)
+
+    def centre(self, kind):
+        self._align(kind, "centre")
+
+    def stack(self, kind):
+        self._align(kind, "stack")
+
+    def clear(self, kind):
+        word = "row" if kind == "row" else "column"
+        ov = self.app._fixed.setdefault("overrides", {})
+        keys = [k for k in self._line_keys(kind) if k in ov]
+        if not keys:
+            return
+        if not messagebox.askyesno("Clear", f"Remove the settings of all {len(keys)} {word}(s)? They go back to "
+                                            "the main grid settings. (Undo Grid Change brings them back.)",
+                                   parent=self):
+            return
+        self.app.push_grid_undo()
+        for k in keys:
+            ov.pop(k, None)
+        self.app._overrides_changed()
+        self.refresh()
+
+    def undo(self):
+        self.app.undo_grid()
+        self.refresh()
+
+    def destroy(self):
+        if getattr(self.app, "_rc_dialog", None) is self:
+            self.app._rc_dialog = None
+        super().destroy()
+
+
 class BackupsDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
@@ -5504,11 +6028,9 @@ class VSelectFeatures:
             self._draw_bg_layer(cv, 1, X, Y, s, lw, lh)
         warn = []
         if cells:
-            bx0 = min(c[2] for c in cells)
-            by0 = min(c[3] for c in cells)
-            bx1 = max(c[2] for c in cells) + cw
-            by1 = max(c[3] for c in cells) + ch
-            if bx0 < 0 or by0 < 0 or bx1 > lw or by1 > lh:
+            gb = grid_bounds(L, tr_bg0) or (0, 0, 0, 0)
+            bx0, by0, bx1, by1 = gb
+            if bx0 < -0.5 or by0 < -0.5 or bx1 > lw + 0.5 or by1 > lh + 0.5:
                 cv.create_rectangle(X(bx0), Y(by0), X(bx1), Y(by1), outline=C["warn"], dash=(4, 3))
                 warn.append("part of the grid is off-screen")
         if self.v_guides.get():
@@ -5523,6 +6045,18 @@ class VSelectFeatures:
                                font=(UI_FONT, 8))
         cv.create_text(X(lw) - 4, Y(lh) - 3, text=f"{int(lw)}×{int(lh)}", anchor="se", fill="#3d4761",
                        font=(UI_FONT, 8))
+        self._rz_box = None
+        if self.v_resize.get() and cells:
+            gb = grid_bounds(L, tr_bg0)
+            if gb:
+                rx0, ry0, rx1, ry1 = X(gb[0]), Y(gb[1]), X(gb[2]), Y(gb[3])
+                self._rz_box = (rx0, ry0, rx1, ry1)
+                cv.create_rectangle(rx0, ry0, rx1, ry1, outline=C["accent"], width=2, dash=(6, 3))
+                for hx, hy in self._rz_handles().values():
+                    cv.create_rectangle(hx - 5, hy - 5, hx + 5, hy + 5, fill=C["accent"], outline="#000000")
+                cv.create_text(rx0, ry0 - 4, anchor="sw", fill=C["accent"], font=(UI_FONT, 9, "bold"),
+                               text=f"{fnum(gb[2] - gb[0], 1)} × {fnum(gb[3] - gb[1], 1)}   at {fnum(gb[0], 1)}, "
+                                    f"{fnum(gb[1], 1)}")
         n_slots, n_cells = len(slots), len(cells)
         over = n_slots - n_cells
         nexc = len(self.select.slots()) - n_slots
@@ -5555,8 +6089,106 @@ class VSelectFeatures:
             self.roster_tree.selection_set(iid)
             self.roster_tree.see(iid)
 
+    RZ_CURSORS = {"nw": "top_left_corner", "se": "bottom_right_corner", "ne": "top_right_corner",
+                  "sw": "bottom_left_corner", "n": "sb_v_double_arrow", "s": "sb_v_double_arrow",
+                  "e": "sb_h_double_arrow", "w": "sb_h_double_arrow", "move": "fleur"}
+
+    def _toggle_resize(self):
+        if self.v_resize.get():
+            self.status_var.set("Move / Resize: drag the box to move the grid, a corner to resize it, an edge to "
+                                "stretch it (Shift + corner stretches freely). Arrow keys nudge it.")
+        self.schedule_preview(10)
+
+    def _rz_handles(self):
+        x0, y0, x1, y1 = self._rz_box
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        return {"nw": (x0, y0), "n": (xm, y0), "ne": (x1, y0), "e": (x1, ym), "se": (x1, y1), "s": (xm, y1),
+                "sw": (x0, y1), "w": (x0, ym)}
+
+    def _rz_hit(self, x, y):
+        if not self.v_resize.get() or not getattr(self, "_rz_box", None):
+            return None
+        for k, (hx, hy) in self._rz_handles().items():
+            if abs(x - hx) <= 8 and abs(y - hy) <= 8:
+                return k
+        x0, y0, x1, y1 = self._rz_box
+        return "move" if x0 <= x <= x1 and y0 <= y <= y1 else None
+
+    def _tr_bg0(self, st=None):
+        tr = dict(self._fixed.get("tr_bg") or {"scale": (1.0, 1.0), "facing": 1})
+        if st and "cell.bg" in st["scales"]:
+            tr["scale"] = tuple(st["scales"]["cell.bg"])
+        return tr
+
+    def _layout_for_state(self, st):
+        L = dict(self.current_layout())
+        v = st["lv"]
+        L.update(pos=(v["pos_x"], v["pos_y"]), cell=(max(1.0, v["cell_w"]), max(1.0, v["cell_h"])),
+                 spacing=(v["sp_x"], v["sp_y"]), pofs=(v["po_x"], v["po_y"]), pscale=(v["ps_x"], v["ps_y"]),
+                 overrides=st["ovr"])
+        return L
+
+    def _rz_apply(self, op, kx, ky, dx=0.0, dy=0.0):
+        st, h = op["st"], op["h"]
+        x0, y0, x1, y1 = op["box"]
+        ax = x1 if "w" in h else x0
+        ay = y1 if "n" in h else y0
+        new = scale_grid_state(st, kx, ky, ax, ay)
+        new["lv"]["pos_x"] += dx
+        new["lv"]["pos_y"] += dy
+        # the engines read cell.size as whole numbers (MUGEN reads every grid number that way)
+        whole = ("cell_w", "cell_h") if self.game and self.game.is_ikemen else (
+            "cell_w", "cell_h", "pos_x", "pos_y", "sp_x", "sp_y", "po_x", "po_y")
+        for k in whole:
+            new["lv"][k] = float(round(new["lv"][k]))
+        new["lv"]["cell_w"], new["lv"]["cell_h"] = max(1.0, new["lv"]["cell_w"]), max(1.0, new["lv"]["cell_h"])
+        if h != "move":
+            # keep the side opposite the handle where it was (perspective makes plain scaling drift a little)
+            def bounds():
+                return grid_bounds(self._layout_for_state(new), self._tr_bg0(new)) or (0, 0, 0, 0)
+
+            def mx():
+                b = bounds()
+                return b[2] if "w" in h else b[0] if "e" in h else (b[0] + b[2]) / 2
+
+            def my():
+                b = bounds()
+                return b[3] if "n" in h else b[1]
+
+            def sx(d):
+                new["lv"]["pos_x"] += d
+
+            def sy(d):
+                new["lv"]["pos_y"] += d
+            settle_1d(mx, sx, x1 if "w" in h else x0 if "e" in h else (x0 + x1) / 2)
+            settle_1d(my, sy, y1 if "n" in h else y0)
+        self._set_grid_state(new)
+        self.schedule_preview(15, roster=True)
+
+    def _rz_nudge(self, dx, dy, e=None):
+        if not self.v_resize.get() or not self.select:
+            return None
+        self.push_grid_undo()
+        st = self._grid_state()
+        st["lv"]["pos_x"] += dx
+        st["lv"]["pos_y"] += dy
+        self._set_grid_state(st)
+        self.schedule_preview(15, roster=True)
+        return "break"
+
     def _pv_press(self, e):
         self.pcanvas.focus_set()
+        self._rz_op = None
+        h = self._rz_hit(e.x, e.y)
+        if h:
+            self.push_grid_undo()
+            st = self._grid_state()
+            box = grid_bounds(self._layout_for_state(st), self._tr_bg0(st))
+            if box:
+                self._rz_op = {"h": h, "st": st, "geom": self._pv_geom, "start": (e.x, e.y), "box": box}
+                self._pv_drag, self._pv_panning, self._pv_moved = None, None, False
+                self.pcanvas.configure(cursor=self.RZ_CURSORS[h])
+                return
         self._pv_drag = self._pv_hit(e.x, e.y)
         self._pv_start = (e.x, e.y)
         self._pv_moved = False
@@ -5568,6 +6200,36 @@ class VSelectFeatures:
             self.pcanvas.configure(cursor="fleur")
 
     def _pv_motion(self, e):
+        op = getattr(self, "_rz_op", None)
+        if op:
+            s = op["geom"][3]
+            dx, dy = (e.x - op["start"][0]) / s, (e.y - op["start"][1]) / s
+            shift = bool(getattr(e, "state", 0) & 0x0001)
+            h = op["h"]
+            if h == "move":
+                if shift:
+                    dx, dy = (dx, 0.0) if abs(dx) >= abs(dy) else (0.0, dy)
+                self._rz_apply(op, 1.0, 1.0, dx, dy)
+                return
+            x0, y0, x1, y1 = op["box"]
+            ax = x1 if "w" in h else x0
+            ay = y1 if "n" in h else y0
+            cx = x0 if "w" in h else x1
+            cy = y0 if "n" in h else y1
+            w0, h0 = (cx - ax) or 1.0, (cy - ay) or 1.0
+            nx, ny = cx + dx, cy + dy
+            if h in ("e", "w"):
+                kx, ky = (nx - ax) / w0, 1.0
+            elif h in ("n", "s"):
+                kx, ky = 1.0, (ny - ay) / h0
+            elif shift:
+                kx, ky = (nx - ax) / w0, (ny - ay) / h0
+            else:
+                kx = ky = ((nx - ax) * w0 + (ny - ay) * h0) / (w0 * w0 + h0 * h0)
+            kx, ky = max(0.05, min(20.0, kx)), max(0.05, min(20.0, ky))
+            op["k"] = (kx, ky)
+            self._rz_apply(op, kx, ky)
+            return
         if self._pv_panning:
             x, y, pan = self._pv_panning
             self._pv_pan = [pan[0] + e.x - x, pan[1] + e.y - y]
@@ -5655,6 +6317,11 @@ class VSelectFeatures:
         self.schedule_preview(10)
 
     def _pv_hover(self, e):
+        if self.v_resize.get() and not getattr(self, "_rz_op", None):
+            h = self._rz_hit(e.x, e.y)
+            self.pcanvas.configure(cursor=self.RZ_CURSORS.get(h, "") if h else "")
+            if h:
+                return
         i = self._pv_hit(e.x, e.y)
         if i == getattr(self, "_pv_last_hover", None):
             return
@@ -5684,6 +6351,18 @@ class VSelectFeatures:
     def _pv_release(self, e):
         self.pcanvas.delete("ghost")
         self.pcanvas.configure(cursor="")
+        op = getattr(self, "_rz_op", None)
+        if op:
+            self._rz_op = None
+            if op["h"] == "move":
+                v = self._grid_state()["lv"]
+                self.log(f"Moved the grid to {fnum(v['pos_x'], 2)}, {fnum(v['pos_y'], 2)} (not saved yet)")
+            elif "k" in op:
+                kx, ky = op["k"]
+                size = f"{round(kx * 100)}%" if abs(kx - ky) < 1e-6 else f"{round(kx * 100)}% × {round(ky * 100)}%"
+                self.log(f"Resized the grid to {size} (not saved yet) — Save to system.def when it looks right")
+            self._refresh_rc_dialog()
+            return
         if self._pv_panning:
             self._pv_panning = None
             self._pv_drag = None
@@ -5775,6 +6454,10 @@ class App(VSelectFeatures, tk.Tk):
         self._pin = None
         self._order_objs = {}
         self._pv_zoom = 1.0
+        self._rc_dialog = None
+        self._rz_op = None
+        self._rz_box = None
+        self._grid_undo = []
         self._pv_pan = [0.0, 0.0]
         self._pv_panning = None
         self._ui_queue = queue.Queue()
@@ -6046,6 +6729,9 @@ class App(VSelectFeatures, tk.Tk):
         self.pcanvas.bind("<ButtonPress-2>", self._pv_pan_start)
         self.pcanvas.bind("<B2-Motion>", self._pv_motion)
         self.pcanvas.bind("<ButtonRelease-2>", self._pv_pan_end)
+        for key, (ddx, ddy) in (("Left", (-1, 0)), ("Right", (1, 0)), ("Up", (0, -1)), ("Down", (0, 1))):
+            self.pcanvas.bind(f"<{key}>", lambda e, a=ddx, b=ddy: self._rz_nudge(a, b, e))
+            self.pcanvas.bind(f"<Shift-{key}>", lambda e, a=ddx, b=ddy: self._rz_nudge(a * 10, b * 10, e))
         self.pcanvas.bind("<Control-c>", lambda e: self.roster_copy())
         self.pcanvas.bind("<Control-v>", lambda e: self.roster_paste())
         self.pcanvas.bind("<Return>", lambda e: self.roster_edit())
@@ -6057,6 +6743,9 @@ class App(VSelectFeatures, tk.Tk):
         ttk.Button(zbar, text="+", width=3, command=lambda: self.pv_zoom_step(1)).pack(side="left")
         ttk.Button(zbar, text="Fit Screen", command=self.pv_zoom_fit).pack(side="left", padx=(8, 4))
         ttk.Button(zbar, text="Zoom to Grid", command=self.pv_zoom_grid).pack(side="left")
+        self.v_resize = tk.BooleanVar(value=False)
+        ttk.Checkbutton(zbar, text="Move / Resize Grid", variable=self.v_resize,
+                        command=self._toggle_resize).pack(side="left", padx=(10, 0))
         ttk.Label(zbar, text="Mouse wheel zooms  •  drag empty space (or middle-drag) to pan",
                   style="Muted.TLabel").pack(side="right")
         self.cap_label = tk.Label(right, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
@@ -6083,7 +6772,9 @@ class App(VSelectFeatures, tk.Tk):
             ttk.Checkbutton(chk, text=txt, variable=var, command=self._on_layout_change).pack(side="left", padx=(6, 12))
         btns = ttk.Frame(form)
         btns.grid(row=4, column=0, columnspan=8, sticky="we", pady=(8, 2))
-        for txt, cmd, sty in (("Auto-Fit…", self.autofit_dialog, "TButton"), ("+ Row", self.add_row, "TButton"),
+        for txt, cmd, sty in (("Auto-Fit…", self.autofit_dialog, "TButton"),
+                              ("Rows & Columns…", self.rows_cols_dialog, "TButton"),
+                              ("Undo Grid", self.undo_grid, "TButton"), ("+ Row", self.add_row, "TButton"),
                               ("+ Column", self.add_col, "TButton"),
                               ("Rows to Fit Roster", self.fit_rows, "TButton"),
                               ("Reload", self.reload_layout, "TButton"),
@@ -7203,6 +7894,14 @@ class App(VSelectFeatures, tk.Tk):
                                "overrides": overrides,
                                "tr_bg": sd.base_transform("cell.bg"), "tr_random": sd.base_transform("cell.random"),
                                "tr_portrait": sd.base_transform("portrait")}
+                scales = {}
+                for k in sd.values:
+                    m = re.match(r"^(cell\.(?:bg|random|slot)|p[12]\.cursor\.[\w.]+?)\.(?:spr|anim)$", k)
+                    if m and m.group(1) not in scales:
+                        scales[m.group(1)] = tuple(sd.nums(m.group(1) + ".scale", 2, [1, 1], repeat=True))
+                for pre in ("cell.bg", "cell.random"):
+                    scales.setdefault(pre, tuple(self._fixed["tr_" + pre[5:]]["scale"]))
+                self._fixed["scales"] = scales
                 self._fixed["motif_sff"] = motif_sprite_path(self.game, sd)
                 self._fixed["bg"] = select_bg_elements(sd)
                 rgb = numlist(sd.ini.get("selectbgdef", "bgclearcolor", "0,0,0"), 3, [0, 0, 0])
@@ -7211,7 +7910,8 @@ class App(VSelectFeatures, tk.Tk):
                     self._fixed[name] = tuple(int(v) for v in sd.nums(key, 2, [0, 0])) if key in sd.values else None
             else:
                 self._fixed = {"localcoord": (320.0, 240.0), "skip": set(), "offsets": {},
-                               "portrait_spr": (9000, 0), "guides": {}}
+                               "portrait_spr": (9000, 0), "guides": {}, "overrides": {}, "scales": {}}
+            self._grid_undo = []
             self._loaded_layout = self._layout_strings()
         finally:
             self._layout_loading = False
@@ -7221,7 +7921,56 @@ class App(VSelectFeatures, tk.Tk):
     def _layout_strings(self):
         d = {k: v.get().strip() for k, v in self.lv.items()}
         d.update(showempty=self.lv_showempty.get(), moveempty=self.lv_moveempty.get(), wrap=self.lv_wrap.get())
+        fx = getattr(self, "_fixed", None) or {}
+        d["ovr"] = json.dumps({k: {p: format_override(p, v) for p, v in sorted(o.items())}
+                               for k, o in sorted((fx.get("overrides") or {}).items())})
+        d["scales"] = json.dumps({k: [fnum(v[0]), fnum(v[1])] for k, v in sorted((fx.get("scales") or {}).items())})
         return d
+
+    # grid state: everything Move/Resize, Rows & Columns and Undo Grid touch
+    GRID_NUM_KEYS = ("pos_x", "pos_y", "cell_w", "cell_h", "sp_x", "sp_y", "po_x", "po_y", "ps_x", "ps_y")
+
+    def _grid_state(self):
+        return {"lv": {k: _num(self.lv[k].get(), 0) for k in self.GRID_NUM_KEYS},
+                "ovr": {k: dict(v) for k, v in (self._fixed.get("overrides") or {}).items()},
+                "scales": dict(self._fixed.get("scales") or {})}
+
+    def _set_grid_state(self, st):
+        self._layout_loading = True
+        try:
+            for k, v in st["lv"].items():
+                self.lv[k].set(fnum(v, 3))
+        finally:
+            self._layout_loading = False
+        self._fixed["overrides"] = {k: dict(v) for k, v in st["ovr"].items() if v}
+        self._fixed["scales"] = dict(st["scales"])
+        for pre in ("cell.bg", "cell.random"):
+            tr = self._fixed.get("tr_" + pre[5:])
+            if tr is not None and pre in st["scales"]:
+                tr["scale"] = tuple(st["scales"][pre])
+        self._overrides_changed()
+
+    def _overrides_changed(self):
+        ov = self._fixed.get("overrides") or {}
+        self._fixed["skip"] = {tuple(int(x) for x in k.split("-")) for k in ov if "*" not in k and ov[k].get("skip")}
+        self._on_layout_change()
+
+    def push_grid_undo(self):
+        st = self._grid_state()
+        stack = self.__dict__.setdefault("_grid_undo", [])
+        if not stack or json.dumps(stack[-1], sort_keys=True, default=str) != json.dumps(st, sort_keys=True,
+                                                                                        default=str):
+            stack.append(st)
+            del stack[:-60]
+
+    def undo_grid(self):
+        stack = getattr(self, "_grid_undo", [])
+        if not stack:
+            self.status_var.set("Nothing to undo in the grid (Reload goes back to the saved system.def)")
+            return
+        self._set_grid_state(stack.pop())
+        self._refresh_rc_dialog()
+        self.log("Undid the last grid change (not saved yet)")
 
     def reload_layout(self):
         if not self.game:
@@ -7230,6 +7979,15 @@ class App(VSelectFeatures, tk.Tk):
         self.load_layout()
         self.rebuild_roster()
         self.schedule_preview()
+        self._refresh_rc_dialog()
+
+    def _refresh_rc_dialog(self):
+        d = getattr(self, "_rc_dialog", None)
+        if d is not None:
+            try:
+                d.refresh()
+            except tk.TclError:
+                self._rc_dialog = None
 
     def _on_layout_change(self, *a):
         if self._layout_loading:
@@ -7237,6 +7995,12 @@ class App(VSelectFeatures, tk.Tk):
         self.layout_dirty = self._layout_strings() != getattr(self, "_loaded_layout", None)
         self.update_title()
         self.schedule_preview(120, roster=True)
+        d = getattr(self, "_rc_dialog", None)
+        if d is not None:
+            try:
+                d.sync_counts()
+            except tk.TclError:
+                self._rc_dialog = None
 
     def current_layout(self):
         g = lambda k, d: _num(self.lv[k].get(), d)  # noqa: E731
@@ -7276,6 +8040,19 @@ class App(VSelectFeatures, tk.Tk):
     def add_col(self):
         self.lv["cols"].set(str(int(_num(self.lv["cols"].get(), 1)) + 1))
 
+    def rows_cols_dialog(self):
+        if not self.select:
+            return
+        d = getattr(self, "_rc_dialog", None)
+        if d is not None:
+            try:
+                d.lift()
+                d.focus_set()
+                return
+            except tk.TclError:
+                pass
+        self._rc_dialog = RowsColsDialog(self)
+
     def autofit_dialog(self):
         if not self.select:
             return
@@ -7297,7 +8074,7 @@ class App(VSelectFeatures, tk.Tk):
         new = {
             "rows": str(L["rows"]), "columns": str(L["cols"]),
             "pos": f"{fmtnum(L['pos'][0])},{fmtnum(L['pos'][1])}",
-            "cell.size": f"{fmtnum(L['cell'][0])},{fmtnum(L['cell'][1])}", "cell.spacing": spacing,
+            "cell.size": f"{max(1, round(L['cell'][0]))},{max(1, round(L['cell'][1]))}", "cell.spacing": spacing,
             "portrait.offset": f"{fmtnum(L['pofs'][0])},{fmtnum(L['pofs'][1])}",
             "portrait.scale": f"{fmtnum(L['pscale'][0])},{fmtnum(L['pscale'][1])}",
             "showemptyboxes": "1" if self.lv_showempty.get() else "0",
@@ -7336,30 +8113,44 @@ class App(VSelectFeatures, tk.Tk):
                     changes[k] = v
             elif not same(old, v):
                 changes[k] = v
+        for pre, v in (self._fixed.get("scales") or {}).items():
+            key = pre + ".scale"
+            cur = sd.nums(key, 2, [1, 1], repeat=True)
+            if abs(cur[0] - v[0]) > 1e-6 or abs(cur[1] - v[1]) > 1e-6:
+                changes[key] = f"{fnum(v[0])}, {fnum(v[1])}"
+        ovr_sets, ovr_dels = override_changes(sd.cell_overrides(), self._fixed.get("overrides") or {})
+        changes.update(ovr_sets)
         for side in ("p1", "p2"):
             key = f"{side}.cursor.startcell"
             if key in sd.values:
                 rc = sd.nums(key, 2, [0, 0])
                 if rc[0] >= L["rows"] or rc[1] >= L["cols"]:
                     changes[key] = f"{min(int(rc[0]), L['rows'] - 1)},{min(int(rc[1]), L['cols'] - 1)}"
-        if not changes:
+        if not changes and not ovr_dels:
             self.layout_dirty = False
             self.update_title()
             self.status_var.set("The grid in system.def is already up to date")
             return True
+        lines = [f"  {k} = {v}" for k, v in changes.items()] + [f"  remove {k}" for k in ovr_dels]
+        if len(lines) > 24:
+            lines = lines[:22] + [f"  …and {len(lines) - 22} more"]
         if confirm and not messagebox.askyesno(
                 "Save grid", "Write these values to\n" + str(sd.path) + "\n\n" +
-                "\n".join(f"  {k} = {v}" for k, v in changes.items()) + "\n\nA backup is made first.", parent=self):
+                "\n".join(lines) + "\n\nA backup is made first.", parent=self):
             return False
         try:
+            for k in ovr_dels:
+                sd.remove(k)
             for k, v in changes.items():
                 sd.set(k, v)
             sd.save(self.game.root, self.settings.get("max_backups", 30))
         except OSError as e:
             messagebox.showerror("Save", f"Couldn't save system.def:\n{e}", parent=self)
             return False
-        self.log(f"Saved the select grid to {self.game.rel(sd.path)}: " +
-                 ", ".join(f"{k}={v}" for k, v in changes.items()), "ok")
+        summary = ", ".join(f"{k}={v}" for k, v in list(changes.items())[:12])
+        extra = len(changes) - 12 + len(ovr_dels)
+        self.log(f"Saved the select grid to {self.game.rel(sd.path)}: " + summary +
+                 (f" (+{extra} more)" if extra > 0 else ""), "ok")
         self._loaded_layout = self._layout_strings()
         self.layout_dirty = False
         self.update_title()

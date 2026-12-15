@@ -2,6 +2,34 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.5.0 — 2026-12-15
+**Added**
+- **Rows & Columns…** (under the select grid) gives each row and each column its own settings. Asked for by splash on Discord. The settings are:
+  - offset, spacing, scale
+  - tilt (X/Y angle) and angle
+  - projection, focal length
+  - skip
+
+  These are Ikemen GO's `cell.*-<row>.*` and `cell.<col>-*.*` overrides. The preview updates as you type, and an **All cells** line covers `cell.*-*`. The editor's tools are:
+  - **Blend First → Last**: set the first and last row, and every row in between gets values that change evenly. This makes perspective "floor" grids easy.
+  - **Centre**: lines every row (or column) up on their shared middle, measured on screen, so it works with tilt and perspective.
+  - **Stack**: puts each row right under the one before it with the gap you choose, also measured on screen.
+  - **Clear All**.
+  - A warning when row and column lines overlap, since Ikemen GO uses only one line per cell.
+- **Move / Resize Grid** (preview toolbar) draws a box with handles around the grid:
+  - drag inside the box to move the grid, or use the arrow keys (Shift = 10)
+  - drag a corner to resize it
+  - drag an edge to stretch it
+  - hold Shift on a corner to stretch freely
+
+  Everything resizes together: position, cell size, spacing, portrait offset/scale, `cell.bg` / `cell.random` / `cell.slot` / cursor scales, and every per-row/column offset, spacing, scale and focal length. Perspective grids keep their look, and the side opposite the handle stays put.
+- **Undo Grid** steps back through grid changes made by moving, resizing, Rows & Columns and its tools.
+
+**Changed**
+- **Save to system.def** also writes per-row/column settings and the sprite scales changed by resizing, and removes settings you cleared. A backup is made first, as always.
+- `cell.size` is always saved as whole numbers, because the engines read it that way. On MUGEN, resizing also keeps position and spacing whole.
+- The "grid goes off-screen" warning uses the grid as it's actually drawn, perspective included.
+
 ## 1.4.1 — 2026-12-11
 **Fixed** (GitHub issue #1, reported by LuigiMario79)
 - The select-screen preview now uses `cell.bg.scale`, so cell boxes are drawn at their real size instead of too big or too small. `cell.random.scale` is used for the Random icon too.

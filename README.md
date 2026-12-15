@@ -34,6 +34,8 @@ A desktop app for installing, arranging and removing characters and stages in **
 ### Select screen preview (`system.def`)
 - Drawn from your screenpack: the select background, the cell box sprite, the Random icon and every character's portrait.
 - Follows the screenpack's scales and per-cell overrides (`cell.<col>-<row>.*`, wildcards included): offsets, spacing, scale, rotation, perspective projection and skips. Tilted or perspective grids look the same as in Ikemen GO.
+- **Rows & Columns…**: give every row or column its own offset, spacing, size, tilt and perspective, with Blend, Centre and Stack tools to line perspective grids up.
+- **Move / Resize Grid**: drag the grid around the preview, or resize it from its corners and edges like a window. Everything scales together.
 - Shows the P1/P2 portrait and name positions, and warns about overflowing slots or a grid that goes off-screen.
 - Edit rows, columns, cell size, spacing and position, or let **Auto-Fit** find the largest cells that fit a screen area you choose.
 - **Zoom and pan**: use the mouse wheel, the − / + buttons or Ctrl +/−. **Zoom to Grid** fills the view with your grid and **Fit Screen** shows the whole screen. Drag empty space, or middle-drag, to pan.
@@ -158,6 +160,34 @@ No GitHub Release is needed.
 - The visual select-screen editing features added in 1.1.0 were inspired by **[VSelect](https://vselect.neocities.org)** by *tunglashor*. They are the properties panel, locked cells, excluded characters, the order and max-matches editor, and the screenpack art preview. Roster Manager is a separate project written from scratch in Python; no VSelect code is included.
 
 ## Changelog
+
+### 1.5.0 — 2026-12-15
+**Added**
+- **Rows & Columns…** (under the select grid) gives each row and each column its own settings. Asked for by splash on Discord. The settings are:
+  - offset, spacing, scale
+  - tilt (X/Y angle) and angle
+  - projection, focal length
+  - skip
+
+  These are Ikemen GO's `cell.*-<row>.*` and `cell.<col>-*.*` overrides. The preview updates as you type, and an **All cells** line covers `cell.*-*`. The editor's tools are:
+  - **Blend First → Last**: set the first and last row, and every row in between gets values that change evenly. This makes perspective "floor" grids easy.
+  - **Centre**: lines every row (or column) up on their shared middle, measured on screen, so it works with tilt and perspective.
+  - **Stack**: puts each row right under the one before it with the gap you choose, also measured on screen.
+  - **Clear All**.
+  - A warning when row and column lines overlap, since Ikemen GO uses only one line per cell.
+- **Move / Resize Grid** (preview toolbar) draws a box with handles around the grid:
+  - drag inside the box to move the grid, or use the arrow keys (Shift = 10)
+  - drag a corner to resize it
+  - drag an edge to stretch it
+  - hold Shift on a corner to stretch freely
+
+  Everything resizes together: position, cell size, spacing, portrait offset/scale, `cell.bg` / `cell.random` / `cell.slot` / cursor scales, and every per-row/column offset, spacing, scale and focal length. Perspective grids keep their look, and the side opposite the handle stays put.
+- **Undo Grid** steps back through grid changes made by moving, resizing, Rows & Columns and its tools.
+
+**Changed**
+- **Save to system.def** also writes per-row/column settings and the sprite scales changed by resizing, and removes settings you cleared. A backup is made first, as always.
+- `cell.size` is always saved as whole numbers, because the engines read it that way. On MUGEN, resizing also keeps position and spacing whole.
+- The "grid goes off-screen" warning uses the grid as it's actually drawn, perspective included.
 
 ### 1.4.1 — 2026-12-11
 **Fixed** (GitHub issue #1, reported by LuigiMario79)
