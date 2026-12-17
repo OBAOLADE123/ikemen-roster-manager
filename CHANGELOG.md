@@ -2,6 +2,16 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.5.1 — 2026-12-16
+**Added**
+- **Fix All Paths…** on the Stages tab checks every stage at once, with no need to select them first. It lists which stages have broken file paths and how many each has, then fixes them all in one go. Each stage's .def is backed up first. Stages whose files are missing from their folder entirely are listed in the log, because those can't be fixed automatically.
+- **Ctrl+A** selects every stage on the Stages tab, and every character on the Characters tab.
+- Clicking **Fix File Paths** with nothing selected offers to fix all stages instead.
+
+**Changed**
+- Fixing many stages is faster, because stages that share a folder (like loose .def files in `stages/`) only search that folder once.
+- Fixing several stages ends with a one-line summary in the log.
+
 ## 1.5.0 — 2026-12-15
 **Added**
 - **Rows & Columns…** (under the select grid) gives each row and each column its own settings. Asked for by splash on Discord. The settings are:

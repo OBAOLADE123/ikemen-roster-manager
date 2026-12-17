@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -2403,11 +2403,14 @@ def _ignore_junk(_d, names):
     return [n for n in names if n.lower() in JUNK_NAMES or n.startswith("._")]
 
 
-def fix_stage_paths(game: Game, def_path: Path, search_root: Path, backup=False, keep=30):
+def fix_stage_paths(game: Game, def_path: Path, search_root: Path, backup=False, keep=30, dry_run=False,
+                    files=None):
     """Rewrite file references in a stage def that no longer resolve.
-    Returns (changed_count, missing_values)."""
+    Returns (changed_count, missing_values). With dry_run nothing is written (the count is what would change).
+    `files` can pass a ready list of the files under search_root (saves re-walking a shared folder)."""
     tf = TextFile(def_path)
-    files = list(iter_files(search_root))
+    if files is None:
+        files = list(iter_files(search_root))
     changed, missing = 0, []
     for i, line in enumerate(tf.lines):
         body, comment = split_comment(line)
@@ -2430,7 +2433,7 @@ def fix_stage_paths(game: Game, def_path: Path, search_root: Path, backup=False,
         prefix = re.match(r"^(\s*[^=]*=[ \t]*)", body).group(1)
         tf.lines[i] = prefix + new + trail + comment
         changed += 1
-    if changed:
+    if changed and not dry_run:
         if backup:
             make_backup(def_path, game.root, keep)
         tf.save()
@@ -6583,6 +6586,8 @@ class App(VSelectFeatures, tk.Tk):
         self.char_tree.bind("<<TreeviewSelect>>", lambda e: self.on_char_select())
         self.char_tree.bind("<Double-1>", lambda e: self.chars_open_folder())
         self.char_tree.bind("<Delete>", lambda e: self.chars_delete())
+        for seq in ("<Control-a>", "<Control-A>"):
+            self.char_tree.bind(seq, lambda e: self._tree_select_all(self.char_tree))
         self.char_tree.bind("<Button-3>", self._char_menu)
         self.char_count = ttk.Label(left, text="", style="Muted.TLabel")
         self.char_count.pack(anchor="w", pady=(6, 0))
@@ -6605,7 +6610,8 @@ class App(VSelectFeatures, tk.Tk):
             ("Add to Stage Select", self.stages_add), ("Remove from Stage Select", self.stages_remove), None,
             ("Stage Properties…", self.stages_props),
             ("Delete Stage…", self.stages_delete, "Danger.TButton"), None,
-            ("Fix File Paths", self.stages_fix), ("Open Folder", self.stages_open_folder),
+            ("Fix File Paths", self.stages_fix), ("Fix All Paths…", self.stages_fix_all),
+            ("Open Folder", self.stages_open_folder),
             ("Refresh", self.refresh_all)])
         self.stage_filter = tk.StringVar()
         e = ttk.Entry(bar, textvariable=self.stage_filter, width=24)
@@ -6623,6 +6629,8 @@ class App(VSelectFeatures, tk.Tk):
         self.stage_tree.tag_configure("unused", foreground=C["muted"])
         self.stage_tree.bind("<<TreeviewSelect>>", lambda e: self.on_stage_select())
         self.stage_tree.bind("<Delete>", lambda e: self.stages_delete())
+        for seq in ("<Control-a>", "<Control-A>"):
+            self.stage_tree.bind(seq, lambda e: self._tree_select_all(self.stage_tree))
         self.stage_tree.bind("<Double-1>", lambda e: self.stages_props())
         self.stage_count = ttk.Label(left, text="", style="Muted.TLabel")
         self.stage_count.pack(anchor="w", pady=(6, 0))
@@ -7442,23 +7450,98 @@ class App(VSelectFeatures, tk.Tk):
                 self.log(f"Couldn't delete {p}: {ex}", "err")
         self.refresh_all()
 
+    def _tree_select_all(self, tree):
+        items = tree.get_children("")
+        if items:
+            tree.selection_set(items)
+        return "break"
+
     def stages_fix(self):
         ss = self.selected_stages() or []
         if not ss:
-            messagebox.showinfo("Fix paths", "Select the stage(s) to check first.", parent=self)
+            if self.stages and messagebox.askyesno(
+                    "Fix paths", "No stage is selected.\n\nCheck and fix the file paths of ALL stages instead?",
+                    parent=self):
+                self.stages_fix_all()
+            elif not self.stages:
+                messagebox.showinfo("Fix paths", "There are no stages to check.", parent=self)
             return
-        total = 0
-        for s in ss:
-            root = s.path.parent
-            try:
-                n, missing = fix_stage_paths(self.game, s.path, root, backup=True,
-                                             keep=self.settings.get("max_backups", 30))
-            except OSError as e:
-                self.log(f"{s.relpath}: {e}", "err")
-                continue
-            total += n
-            self.log(f"{s.relpath}: fixed {n} path(s)" + (f"; still missing: {', '.join(missing)}" if missing else ""),
-                     "warn" if missing else "ok")
+        self._fix_stages(ss)
+
+    def stages_fix_all(self):
+        """Check every stage (not just the selected ones), show what's broken, then fix them all at once."""
+        if not self.require_game() or not self.stages:
+            if self.game and not self.stages:
+                messagebox.showinfo("Fix All Paths", "There are no stages to check.", parent=self)
+            return
+        self.busy(True)
+        try:
+            broken, unfixable, cache = [], [], {}
+            for st in self.stages:
+                root = st.path.parent
+                try:
+                    if root not in cache:
+                        cache[root] = list(iter_files(root))
+                    n, missing = fix_stage_paths(self.game, st.path, root, dry_run=True, files=cache[root])
+                except OSError as e:
+                    self.log(f"{st.relpath}: {e}", "err")
+                    continue
+                if n:
+                    broken.append((st, n, missing))
+                elif missing:
+                    unfixable.append((st, missing))
+        finally:
+            self.busy(False)
+        if not broken:
+            msg = f"Checked {len(self.stages)} stage(s): no broken file paths that can be fixed."
+            if unfixable:
+                msg += (f"\n\n{len(unfixable)} stage(s) point to files that aren't anywhere in their folder, so "
+                        "they can't be fixed automatically (see the log).")
+                for st, missing in unfixable:
+                    self.log(f"{st.relpath}: missing {', '.join(missing)}", "warn")
+            messagebox.showinfo("Fix All Paths", msg, parent=self)
+            return
+        refs = sum(n for _s, n, _m in broken)
+        names = [f"  • {st.relpath} ({n})" for st, n, _m in broken]
+        if len(names) > 15:
+            names = names[:14] + [f"  …and {len(names) - 14} more"]
+        if not messagebox.askyesno(
+                "Fix All Paths",
+                f"Checked {len(self.stages)} stage(s). {len(broken)} of them have {refs} broken file path(s) that "
+                "can be fixed:\n\n" + "\n".join(names) +
+                "\n\nFix them all now? Each stage's .def is backed up first.", parent=self):
+            return
+        self._fix_stages([st for st, _n, _m in broken], cache)
+        for st, missing in unfixable:
+            self.log(f"{st.relpath}: still missing {', '.join(missing)} (not found in its folder)", "warn")
+
+    def _fix_stages(self, stages, cache=None):
+        cache = {} if cache is None else cache
+        total, fixed_stages, still = 0, 0, 0
+        self.busy(True)
+        try:
+            for st in stages:
+                root = st.path.parent
+                try:
+                    if root not in cache:
+                        cache[root] = list(iter_files(root))
+                    n, missing = fix_stage_paths(self.game, st.path, root, backup=True,
+                                                 keep=self.settings.get("max_backups", 30), files=cache[root])
+                except OSError as e:
+                    self.log(f"{st.relpath}: {e}", "err")
+                    continue
+                total += n
+                fixed_stages += 1 if n else 0
+                still += 1 if missing else 0
+                self.log(f"{st.relpath}: fixed {n} path(s)" + (
+                    f"; still missing: {', '.join(missing)}" if missing else ""), "warn" if missing else "ok")
+        finally:
+            self.busy(False)
+        if len(stages) > 1:
+            self.log(f"Fixed {total} path(s) in {fixed_stages} of {len(stages)} stage(s)" +
+                     (f"; {still} stage(s) still point to missing files" if still else ""),
+                     "warn" if still else "ok")
+            self.status_var.set(f"Fixed {total} file path(s) in {fixed_stages} stage(s)")
         self.on_stage_select()
 
     def stages_open_folder(self):
