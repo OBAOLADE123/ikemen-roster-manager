@@ -161,6 +161,26 @@ No GitHub Release is needed.
 
 ## Changelog
 
+### 1.5.2 — 2026-12-20
+**Fixed**
+- **The select screen preview didn't match Ikemen GO 1.0 for tilted / perspective grids** (reported by splash). Ikemen GO changed what `focallength` means on 2026-12-06 (engine commits b2a041c9 and 1827036b):
+  - **1.0 and older:** it's counted in 320×240 game units, and 0 means no perspective.
+  - **Nightly builds since that date:** it's counted in the screenpack's own units, and 0 means a default of 512 game units.
+
+  For a 1280×720 screenpack, the same number gives a perspective 3× stronger on nightly. The preview used to draw everything the nightly way; now it draws each version correctly.
+
+**Added**
+- **"Draw tilt / perspective like:"** (under the preview) picks the rules: **Auto** (default), **Ikemen GO 1.0 / older**, or **Nightly**. A note next to it shows which rules are used and why. Auto works it out from:
+  1. the Ikemen GO .exe's build date (stamped into release builds)
+  2. or `ikemen_updater_state.json` written by Ikemen GO Updater
+  3. or, when neither is found, the 1.0 rules (the latest release)
+- **Convert Focal Lengths…** makes a screenpack look the way it was made on the engine you use now:
+  - "made for nightly → 1.0" divides every focallength by the screenpack scale (3 for 1280×720)
+  - "made for 1.0 → nightly" multiplies by it
+
+  It covers every focallength in system.def (grid cells, cursors, text…) but not backgrounds. A backup is made first.
+- Rows & Columns' Centre and Stack tools, the Move / Resize box and "Zoom to Grid" all use the selected rules.
+
 ### 1.5.1 — 2026-12-16
 **Added**
 - **Fix All Paths…** on the Stages tab checks every stage at once, with no need to select them first. It lists which stages have broken file paths and how many each has, then fixes them all in one go. Each stage's .def is backed up first. Stages whose files are missing from their folder entirely are listed in the log, because those can't be fixed automatically.

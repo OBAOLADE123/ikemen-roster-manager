@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -78,6 +78,7 @@ DEFAULT_SETTINGS = {
     "keep_blank_on_remove": False,
     "show_portraits": True,
     "fit_portraits": False,
+    "focal_rules": "auto",
     "show_names": True,
     "show_guides": True,
     "max_backups": 30,
@@ -1558,8 +1559,21 @@ def compute_cells(L):
     return cells
 
 
-def cell_transform(base, ov):
-    """Ikemen's getCellTransform: a non-zero / non-empty override value wins over the element's own value."""
+def cell_transform(base, ov, L=None):
+    """Ikemen's getCellTransform: a non-zero / non-empty override value wins over the element's own value.
+    With L, the focal length is also turned into screenpack units by the engine's rules (see FOCAL_CHANGE)."""
+    t = _cell_transform(base, ov)
+    if L is not None and is_perspective(t):
+        f = t.get("focallength", 0) or 0
+        ls = engine_local_scale(L["localcoord"])
+        if L.get("focal_rules") == "old":
+            t["focallength"] = f * ls if f > 0 else 0  # 1.0: game units; 0 can't project (drawn flat here)
+        else:
+            t["focallength"] = f if f > 0 else 512 * ls  # nightly: localcoord units; 0 = 512 game units
+    return t
+
+
+def _cell_transform(base, ov):
     t = dict(base)
     if ov:
         if "scale" in ov and (ov["scale"][0] != 0 or ov["scale"][1] != 0):
@@ -1673,9 +1687,9 @@ def warp_rgba(w, h, rgba, hinv, x0, y0, bw, bh, step):
     return bytes(out)
 
 
-def box_transform(tr_bg0, ov):
+def box_transform(tr_bg0, ov, L=None):
     """Transform of a cell's box (cell.size): the per-cell scale relative to cell.bg.scale, plus rotation."""
-    t = cell_transform(tr_bg0, ov)
+    t = cell_transform(tr_bg0, ov, L)
     b = tr_bg0["scale"]
     return dict(t, scale=(t["scale"][0] / b[0] if b[0] else 1.0, t["scale"][1] / b[1] if b[1] else 1.0))
 
@@ -1683,7 +1697,7 @@ def box_transform(tr_bg0, ov):
 def cell_corners(L, tr_bg0, r, c, x, y):
     """The four corners of a cell's box on screen, in screenpack units (perspective included)."""
     cw, ch = L["cell"]
-    t = box_transform(tr_bg0, cell_override(L, c, r))
+    t = box_transform(tr_bg0, cell_override(L, c, r), L)
     if not needs_warp(t):
         w, h = cw * t["scale"][0], ch * t["scale"][1]
         return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
@@ -1909,6 +1923,95 @@ def find_engine_exe(game):
         if low.endswith(".exe") and ("ikemen" in low or "mugen" in low) and (root / real).is_file():
             return root / real
     return None
+
+
+# Ikemen GO changed the unit of screenpack "focallength" on 2026-12-06 (commits b2a041c9 / 1827036b):
+# before (v1.0.0 and older): the number is in 320x240 game units, and 0 can't project;
+# after (nightly builds since then): the number is in the screenpack's localcoord units, and 0 means 512 game units.
+FOCAL_CHANGE = datetime.datetime(2026, 12, 6, 16, 28, 41, tzinfo=datetime.timezone.utc)
+FOCAL_RULE_LABELS = {"auto": "Auto (detect)", "old": "Ikemen GO 1.0 / older", "new": "Nightly (Dec 6 2026 or newer)"}
+_BUILD_DATE_CACHE = {}
+
+
+def engine_local_scale(localcoord):
+    """Ikemen's localScale for a screenpack: its width (or 4:3 width for widescreen) divided by 320."""
+    lw, lh = localcoord
+    v = lw
+    if lw * 3 > lh * 4:
+        v = lh * 4 / 3
+    return (v / 320.0) or 1.0
+
+
+def exe_build_date(path):
+    """The "BuildDate" (YYYY.MM.DD) Ikemen GO's release builds stamp into the exe's version info, or None."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    ck = (str(path), st.st_mtime, st.st_size)
+    if ck in _BUILD_DATE_CACHE:
+        return _BUILD_DATE_CACHE[ck]
+    key = "BuildDate".encode("utf-16-le") + b"\0\0"
+    found = None
+    try:
+        with open(path, "rb") as fh:
+            size = st.st_size
+            for start in (max(0, size - 8 * 1024 * 1024), 0):  # resources sit near the end of the file
+                fh.seek(start)
+                data = fh.read()
+                i = data.find(key)
+                if i >= 0:
+                    j = i + len(key)
+                    while data[j:j + 2] == b"\0\0" and j < i + 64:
+                        j += 2
+                    end = j
+                    while end + 1 < len(data) and data[end:end + 2] != b"\0\0" and end < j + 64:
+                        end += 2
+                    txt = data[j:end].decode("utf-16-le", "ignore")
+                    m = re.search(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})", txt)
+                    if m:
+                        found = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    break
+                if start == 0:
+                    break
+    except OSError:
+        found = None
+    _BUILD_DATE_CACHE[ck] = found
+    return found
+
+
+def _parse_when(txt):
+    try:
+        d = datetime.datetime.fromisoformat(str(txt).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def detect_focal_rules(game):
+    """Which Ikemen GO focal-length rules the installed engine uses: ("old" | "new" | None, reason)."""
+    if not game or not game.is_ikemen:
+        return None, "not Ikemen GO"
+    exe = find_engine_exe(game)
+    if exe is not None:
+        bd = exe_build_date(exe)
+        if bd is not None:
+            return ("new" if bd >= FOCAL_CHANGE.date() else "old"), f"{exe.name} built {bd:%Y-%m-%d}"
+    try:
+        state = json.loads((game.root / "ikemen_updater_state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = None
+    if isinstance(state, dict):
+        tag = str(state.get("tag") or "")
+        when = _parse_when(state.get("asset_updated") or "") or _parse_when(state.get("published_at") or "")
+        if when is not None:
+            return ("new" if when >= FOCAL_CHANGE else "old"), f"{tag or 'build'} from {when:%Y-%m-%d} (Ikemen GO Updater)"
+        m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+        if m and tuple(int(x) for x in m.groups()) <= (1, 0, 0):
+            return "old", f"{tag} (Ikemen GO Updater)"
+        if tag.lower() == "nightly":
+            return "new", "nightly (Ikemen GO Updater)"
+    return None, "engine version unknown"
 
 
 def launch_engine(game, args=None):
@@ -5934,9 +6037,9 @@ class VSelectFeatures:
             if hidden == "0":
                 hidden = ""
             ov = cell_override(L, c, r)
-            tr_bg = cell_transform(tr_bg0, ov)
-            tr_rnd = cell_transform(tr_rnd0, ov)
-            tr_p = cell_transform(tr_p0, ov)
+            tr_bg = cell_transform(tr_bg0, ov, L)
+            tr_rnd = cell_transform(tr_rnd0, ov, L)
+            tr_p = cell_transform(tr_p0, ov, L)
             # the cell box: cell.size, enlarged/shrunk like the cell background by any per-cell scale override
             bsx = tr_bg["scale"][0] / tr_bg0["scale"][0] if tr_bg0["scale"][0] else 1.0
             bsy = tr_bg["scale"][1] / tr_bg0["scale"][1] if tr_bg0["scale"][1] else 1.0
@@ -6022,7 +6125,7 @@ class VSelectFeatures:
                 off = ov.get("offset", (0.0, 0.0)) if ov else (0.0, 0.0)
                 x = L["pos"][0] + c * (cw + sp[0]) + off[0]
                 y = L["pos"][1] + r * (ch + sp[1]) + off[1]
-                tb = cell_transform(tr_bg0, ov)
+                tb = cell_transform(tr_bg0, ov, L)
                 tb = dict(tb, scale=(tb["scale"][0] / (tr_bg0["scale"][0] or 1), tb["scale"][1] / (tr_bg0["scale"][1] or 1)))
                 q = self._quad(x, y, cw, ch, tb, lw, lh, X, Y)
                 cv.create_polygon(*[v for p_ in q for v in p_], fill="", outline="#3a2a2a", dash=(1, 2))
@@ -6759,6 +6862,18 @@ class App(VSelectFeatures, tk.Tk):
         self.cap_label = tk.Label(right, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
                                   anchor="w", justify="left")
         self.cap_label.pack(fill="x")
+        erow = ttk.Frame(right)
+        erow.pack(fill="x", pady=(2, 0))
+        ttk.Label(erow, text="Draw tilt / perspective like:").pack(side="left")
+        self.v_focal = tk.StringVar(value=FOCAL_RULE_LABELS.get(self.settings.get("focal_rules", "auto"),
+                                                                 FOCAL_RULE_LABELS["auto"]))
+        cb = ttk.Combobox(erow, textvariable=self.v_focal, values=list(FOCAL_RULE_LABELS.values()), width=28,
+                          state="readonly")
+        cb.pack(side="left", padx=(6, 6))
+        cb.bind("<<ComboboxSelected>>", lambda e: self._focal_rules_changed())
+        self.focal_info = ttk.Label(erow, text="", style="Muted.TLabel")
+        self.focal_info.pack(side="left")
+        ttk.Button(erow, text="Convert Focal Lengths…", command=self.convert_focal_dialog).pack(side="right")
         form = ttk.LabelFrame(right, text="Select grid  —  system.def [Select Info]", padding=(10, 6))
         form.pack(fill="x", pady=(6, 0))
         self.lv = {}
@@ -7995,6 +8110,8 @@ class App(VSelectFeatures, tk.Tk):
                 self._fixed = {"localcoord": (320.0, 240.0), "skip": set(), "offsets": {},
                                "portrait_spr": (9000, 0), "guides": {}, "overrides": {}, "scales": {}}
             self._grid_undo = []
+            self._focal_cache = None
+            self._update_focal_info()
             self._loaded_layout = self._layout_strings()
         finally:
             self._layout_loading = False
@@ -8094,6 +8211,7 @@ class App(VSelectFeatures, tk.Tk):
             "pscale": (g("ps_x", 1), g("ps_y", 1)), "showempty": self.lv_showempty.get(),
             "skip": self._fixed["skip"], "offsets": self._fixed["offsets"],
             "overrides": self._fixed.get("overrides", {}),
+            "focal_rules": self.focal_rules()[0],
             "localcoord": self._fixed["localcoord"], "portrait_spr": self._fixed["portrait_spr"],
             "guides": self._fixed["guides"],
         }
@@ -8122,6 +8240,130 @@ class App(VSelectFeatures, tk.Tk):
 
     def add_col(self):
         self.lv["cols"].set(str(int(_num(self.lv["cols"].get(), 1)) + 1))
+
+    def focal_rules(self):
+        """("old" | "new", explanation) used for drawing tilt / perspective in the preview."""
+        choice = self.settings.get("focal_rules", "auto")
+        if choice in ("old", "new"):
+            return choice, "chosen by you"
+        ck = (str(self.game.root) if self.game else None,)
+        cache = self.__dict__.get("_focal_cache")
+        if not cache or cache[0] != ck:
+            rules, why = detect_focal_rules(self.game) if self.game else (None, "no game")
+            cache = (ck, rules, why)
+            self._focal_cache = cache
+        rules, why = cache[1], cache[2]
+        if rules is None:
+            return "old", why + " — assuming 1.0 (the latest release)"
+        return rules, why
+
+    def _update_focal_info(self):
+        rules, why = self.focal_rules()
+        name = "Ikemen GO 1.0 rules" if rules == "old" else "nightly rules"
+        try:
+            self.focal_info.configure(text=f"→ {name}  ({why})")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _focal_rules_changed(self):
+        inv = {v: k for k, v in FOCAL_RULE_LABELS.items()}
+        self.settings["focal_rules"] = inv.get(self.v_focal.get(), "auto")
+        self.settings.save()
+        self._focal_cache = None
+        self._update_focal_info()
+        self.schedule_preview(10, roster=True)
+
+    def convert_focal_dialog(self):
+        if not self.require_game() or not self.sysdef or not self.sysdef.exists:
+            return
+        ls = engine_local_scale(self.sysdef.localcoord)
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title("Convert focal lengths")
+        win.configure(bg=C["bg"])
+        win.transient(self)
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, wraplength=520, justify="left", text=(
+            "Ikemen GO changed what \"focallength\" means on Dec 6 2026. Ikemen GO 1.0 counts it in 320×240 game "
+            f"units; newer nightly builds count it in this screenpack's own units ({int(self.sysdef.localcoord[0])}×"
+            f"{int(self.sysdef.localcoord[1])}), so the same number gives a {fnum(ls, 3)}× stronger perspective "
+            "on nightly.\n\nConvert every focallength in this system.def so the screenpack looks the way it was "
+            "made, on the engine you use now. Backgrounds ([...BG] sections) aren't touched. A backup is made first.")
+                  ).pack(anchor="w")
+        choice = tk.StringVar(value="to_old" if self.focal_rules()[0] == "old" else "to_new")
+        ttk.Radiobutton(body, variable=choice, value="to_old",
+                        text=f"It was made for nightly → make it look the same on Ikemen GO 1.0 (÷ {fnum(ls, 3)})"
+                        ).pack(anchor="w", pady=(10, 2))
+        ttk.Radiobutton(body, variable=choice, value="to_new",
+                        text=f"It was made for 1.0 → make it look the same on nightly (× {fnum(ls, 3)})"
+                        ).pack(anchor="w")
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(12, 0))
+
+        def go():
+            win.destroy()
+            self.convert_focal_lengths(choice.get())
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Convert", style="Accent.TButton", command=go).pack(side="right", padx=(0, 6))
+        center_on(win, self)
+        win.deiconify()
+
+    def convert_focal_lengths(self, direction):
+        """Multiply (to_new) or divide (to_old) every non-zero focallength in system.def by the localcoord scale."""
+        sd = self.sysdef
+        if not sd or not sd.exists:
+            return 0
+        if self.layout_dirty:
+            if not messagebox.askyesno("Convert focal lengths", "The grid has unsaved changes. Save them to "
+                                       "system.def first? (Needed before converting.)", parent=self):
+                return 0
+            if not self.save_layout(confirm=False):
+                return 0
+        ls = engine_local_scale(sd.localcoord)
+        k = ls if direction == "to_new" else 1.0 / ls
+        tf = sd.tf
+        section, n = "", 0
+        for i, line in enumerate(tf.lines):
+            body, comment = split_comment(line)
+            m = re.match(r"^\s*\[(.+?)\]", body)
+            if m:
+                section = m.group(1).strip().lower()
+                continue
+            if "=" not in body or "bg" in section:
+                continue
+            key, val = body.split("=", 1)
+            if not re.fullmatch(r"(?:.*\.)?focallength", key.strip().lower()):
+                continue
+            try:
+                f = float(val.strip().split(",")[0])
+            except ValueError:
+                continue
+            if f == 0:
+                continue
+            prefix = body[:body.index("=") + 1]
+            v = f * k
+            v = round(v, 2) if abs(v - round(v, 2)) < 0.0015 else round(v, 4)
+            tf.lines[i] = prefix + " " + fnum(v, 4) + comment
+            n += 1
+        if not n:
+            messagebox.showinfo("Convert focal lengths", "This system.def has no focal lengths to convert.", parent=self)
+            return 0
+        try:
+            make_backup(sd.path, self.game.root, self.settings.get("max_backups", 30))
+            tf.save()
+        except OSError as e:
+            messagebox.showerror("Convert focal lengths", f"Couldn't save system.def:\n{e}", parent=self)
+            return 0
+        self.sysdef = SystemDef(self.game.system_def)
+        self.load_layout()
+        self.rebuild_roster()
+        self.schedule_preview()
+        self._refresh_rc_dialog()
+        word = "Ikemen GO 1.0" if direction == "to_old" else "nightly"
+        self.log(f"Converted {n} focal length(s) in {self.game.rel(sd.path)} for {word} "
+                 f"({'÷' if direction == 'to_old' else '×'} {fnum(ls, 3)})", "ok")
+        return n
 
     def rows_cols_dialog(self):
         if not self.select:
