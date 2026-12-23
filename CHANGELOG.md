@@ -2,6 +2,13 @@
 
 All notable changes to Ikemen GO / MUGEN Roster Manager.
 
+## 1.5.3 — 2026-12-23
+**Fixed**
+- **On small screens (like 1366×768 laptops) the Select Screen tab's grid settings were cut off and couldn't be reached** (reported by ScoopsAhoy). Now:
+  - the window opens at a size that fits the screen, instead of a fixed 1500×940;
+  - the grid settings sit below the preview with a **draggable divider**, and they **scroll** (scrollbar or mouse wheel) when there isn't room, so they're always reachable;
+  - the preview shrinks to make room, and on short screens the preview and the log pane start smaller.
+
 ## 1.5.2 — 2026-12-20
 **Fixed**
 - **The select screen preview didn't match Ikemen GO 1.0 for tilted / perspective grids** (reported by splash). Ikemen GO changed what `focallength` means on 2026-12-06 (engine commits b2a041c9 and 1827036b):

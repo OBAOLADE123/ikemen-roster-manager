@@ -52,7 +52,7 @@ import zlib
 from pathlib import Path
 
 APP_NAME = "Ikemen GO / MUGEN Character & Stage Manager"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 IS_WIN = os.name == "nt"
 GITHUB_REPO = "OBAOLADE123/ikemen-roster-manager"
 GITHUB_BRANCH = "main"
@@ -6536,8 +6536,15 @@ class App(VSelectFeatures, tk.Tk):
     def __init__(self, files=None):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1500x940")
-        self.minsize(1150, 720)
+        # fit the window to the screen (laptops at 1366x768 can't show 1500x940)
+        try:
+            sw, sh = int(self.winfo_screenwidth()), int(self.winfo_screenheight())
+        except (TypeError, ValueError, tk.TclError):
+            sw, sh = 1920, 1080
+        w, h = min(1500, sw - 40), min(940, sh - 90)
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h - 40) // 2)}")
+        self.minsize(min(1150, w), min(720, h))
+        self._small_screen = sh < 900
         self.configure(bg=C["bg"])
         self.settings = Settings.load()
         setup_style(self)
@@ -6627,7 +6634,7 @@ class App(VSelectFeatures, tk.Tk):
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self.schedule_preview(30))
         logf = ttk.Frame(outer)
         outer.add(logf, weight=1)
-        self.log_text = tk.Text(logf, height=5, bg=C["panel"], fg=C["muted"], relief="flat", wrap="word",
+        self.log_text = tk.Text(logf, height=3 if self._small_screen else 5, bg=C["panel"], fg=C["muted"], relief="flat", wrap="word",
                                 font=(MONO_FONT, 9), state="disabled", bd=0, padx=8, pady=6,
                                 highlightthickness=0)
         ls = ttk.Scrollbar(logf, orient="vertical", command=self.log_text.yview)
@@ -6810,7 +6817,39 @@ class App(VSelectFeatures, tk.Tk):
         ttk.Label(left, text="Drag rows to reorder • drag a character onto a shared slot to add it there",
                   style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
 
-        opts = ttk.Frame(right)
+        # preview on top, grid settings below; drag the divider, and the settings scroll when there's no room
+        rpane = ttk.PanedWindow(right, orient="vertical")
+        rpane.pack(fill="both", expand=True)
+        top = ttk.Frame(rpane)
+        rpane.add(top, weight=3)
+        bottom = ttk.Frame(rpane)
+        rpane.add(bottom, weight=1)
+        self._sel_pane = rpane
+        gsc = tk.Canvas(bottom, bg=C["bg"], highlightthickness=0, height=150)
+        gsb = ttk.Scrollbar(bottom, orient="vertical", command=gsc.yview)
+        gsc.configure(yscrollcommand=gsb.set)
+        gsb.pack(side="right", fill="y")
+        gsc.pack(side="left", fill="both", expand=True)
+        ginner = ttk.Frame(gsc)
+        gwin = gsc.create_window(0, 0, window=ginner, anchor="nw")
+        ginner.bind("<Configure>", lambda e: gsc.configure(scrollregion=gsc.bbox("all")))
+        gsc.bind("<Configure>", lambda e: gsc.itemconfigure(gwin, width=e.width))
+
+        def _gwheel(e):
+            try:
+                w = self.winfo_containing(e.x_root, e.y_root)
+            except (tk.TclError, KeyError, AttributeError):
+                return None
+            while w is not None and w is not gsc:
+                w = getattr(w, "master", None)
+            if w is gsc and gsc.yview() != (0.0, 1.0):
+                gsc.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1, "units")
+            return None
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(seq, _gwheel, add="+")
+        self._grid_scroll = (gsc, ginner)
+        self.after(400, self._place_select_sash)
+        opts = ttk.Frame(top)
         opts.pack(fill="x")
         ttk.Label(opts, text="Select screen preview", style="H.TLabel").pack(side="left")
         self.v_show_p = tk.BooleanVar(value=self.settings.get("show_portraits", True))
@@ -6825,7 +6864,8 @@ class App(VSelectFeatures, tk.Tk):
         for var, txt in ((self.v_hidden, "Hidden"), (self.v_guides, "Guides"), (self.v_names, "Names"), (self.v_fit_p, "Fit portraits to cells"),
                          (self.v_show_p, "Portraits"), (self.v_art, "Screenpack art")):
             ttk.Checkbutton(opts, text=txt, variable=var, command=self._preview_opts_changed).pack(side="right", padx=6)
-        self.pcanvas = tk.Canvas(right, bg=C["canvas"], highlightthickness=0, height=420)
+        self.pcanvas = tk.Canvas(top, bg=C["canvas"], highlightthickness=0,
+                                 height=240 if self._small_screen else 420)
         self.pcanvas.pack(fill="both", expand=True, pady=(6, 4))
         self.pcanvas.bind("<Configure>", lambda e: self.schedule_preview(80))
         self.pcanvas.bind("<ButtonPress-1>", self._pv_press)
@@ -6846,7 +6886,7 @@ class App(VSelectFeatures, tk.Tk):
         self.pcanvas.bind("<Control-c>", lambda e: self.roster_copy())
         self.pcanvas.bind("<Control-v>", lambda e: self.roster_paste())
         self.pcanvas.bind("<Return>", lambda e: self.roster_edit())
-        zbar = ttk.Frame(right)
+        zbar = ttk.Frame(top)
         zbar.pack(fill="x", pady=(0, 2))
         self.zoom_var = tk.StringVar(value="100%")
         ttk.Button(zbar, text="−", width=3, command=lambda: self.pv_zoom_step(-1)).pack(side="left")
@@ -6859,10 +6899,10 @@ class App(VSelectFeatures, tk.Tk):
                         command=self._toggle_resize).pack(side="left", padx=(10, 0))
         ttk.Label(zbar, text="Mouse wheel zooms  •  drag empty space (or middle-drag) to pan",
                   style="Muted.TLabel").pack(side="right")
-        self.cap_label = tk.Label(right, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
+        self.cap_label = tk.Label(top, text="", bg=C["bg"], fg=C["muted"], font=(UI_FONT, 10, "bold"),
                                   anchor="w", justify="left")
         self.cap_label.pack(fill="x")
-        erow = ttk.Frame(right)
+        erow = ttk.Frame(top)
         erow.pack(fill="x", pady=(2, 0))
         ttk.Label(erow, text="Draw tilt / perspective like:").pack(side="left")
         self.v_focal = tk.StringVar(value=FOCAL_RULE_LABELS.get(self.settings.get("focal_rules", "auto"),
@@ -6874,7 +6914,7 @@ class App(VSelectFeatures, tk.Tk):
         self.focal_info = ttk.Label(erow, text="", style="Muted.TLabel")
         self.focal_info.pack(side="left")
         ttk.Button(erow, text="Convert Focal Lengths…", command=self.convert_focal_dialog).pack(side="right")
-        form = ttk.LabelFrame(right, text="Select grid  —  system.def [Select Info]", padding=(10, 6))
+        form = ttk.LabelFrame(ginner, text="Select grid  —  system.def [Select Info]", padding=(10, 6))
         form.pack(fill="x", pady=(6, 0))
         self.lv = {}
         for i, (key, label, default, lo, hi, inc) in enumerate(LAYOUT_SPECS):
@@ -8364,6 +8404,19 @@ class App(VSelectFeatures, tk.Tk):
         self.log(f"Converted {n} focal length(s) in {self.game.rel(sd.path)} for {word} "
                  f"({'÷' if direction == 'to_old' else '×'} {fnum(ls, 3)})", "ok")
         return n
+
+    def _place_select_sash(self):
+        """Give the grid settings their full height when the window has room; otherwise split it, and the
+        settings scroll."""
+        try:
+            pane, (_gsc, ginner) = self._sel_pane, self._grid_scroll
+            total = int(pane.winfo_height())
+            need = int(ginner.winfo_reqheight()) + 4
+            if total < 50 or need < 20:
+                return
+            pane.sashpos(0, max(int(total * 0.45), total - need))
+        except (tk.TclError, TypeError, ValueError, AttributeError):
+            pass
 
     def rows_cols_dialog(self):
         if not self.select:
